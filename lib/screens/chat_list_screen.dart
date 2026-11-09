@@ -1,10 +1,12 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/student.dart';
 import '../models/message.dart';
 import '../services/firebase_service.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import 'chat_screen.dart';
-import '../utils/responsive_builder.dart';
 import '../widgets/theme/theme_switcher.dart';
 
 class ChatListScreen extends StatefulWidget {
@@ -14,25 +16,21 @@ class ChatListScreen extends StatefulWidget {
   final bool embedded;
 
   const ChatListScreen({
-    Key? key,
+    super.key,
     required this.students,
     required this.userType,
     required this.userName,
     this.embedded = false,
-  }) : super(key: key);
+  });
 
   @override
   State<ChatListScreen> createState() => _ChatListScreenState();
 }
 
-class _ChatListScreenState extends State<ChatListScreen> with SingleTickerProviderStateMixin {
+class _ChatListScreenState extends State<ChatListScreen> {
   final TextEditingController _searchController = TextEditingController();
   List<Student> filteredStudents = [];
   Map<String, int> unreadMessages = {};
-  
-  // Animation controllers for staggered animations
-  late AnimationController _animationController;
-  late Animation<double> _fadeAnimation;
   StreamSubscription<Map<String, int>>? _unreadSub;
 
   @override
@@ -40,19 +38,7 @@ class _ChatListScreenState extends State<ChatListScreen> with SingleTickerProvid
     super.initState();
     filteredStudents = List.from(widget.students);
     _searchController.addListener(_filterStudents);
-    
-    _animationController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 800),
-    );
-    
-    _fadeAnimation = CurvedAnimation(
-      parent: _animationController,
-      curve: Curves.easeInOut,
-    );
-    
-    _animationController.forward();
-    
+
     _unreadSub = FirebaseService.getAllUnreadMessages(widget.userType).listen((counts) {
       if (!mounted) return;
       setState(() {
@@ -65,7 +51,6 @@ class _ChatListScreenState extends State<ChatListScreen> with SingleTickerProvid
   void dispose() {
     _unreadSub?.cancel();
     _searchController.dispose();
-    _animationController.dispose();
     super.dispose();
   }
 
@@ -120,261 +105,158 @@ class _ChatListScreenState extends State<ChatListScreen> with SingleTickerProvid
     );
   }
 
-  Widget _buildBody(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+  int get _totalUnread =>
+      unreadMessages.entries
+          .where((e) => widget.students.any((s) => s.id == e.key))
+          .fold(0, (sum, e) => sum + e.value);
 
-    return FadeTransition(
-      opacity: _fadeAnimation,
-      child: Column(
-        children: [
-          Padding(
-            padding: EdgeInsets.all(context.spacingMd),
-            child: TextField(
-              controller: _searchController,
-              decoration: InputDecoration(
-                hintText:
-                    context.isMobile ? 'Search...' : 'Search students...',
-                prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                contentPadding: const EdgeInsets.symmetric(vertical: 0),
+  Widget _buildHeaderBlock(BuildContext context) {
+    final unread = _totalUnread;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const ZPageHeader(title: 'Messages'),
+        if (unread > 0) ...[
+          const SizedBox(height: 4),
+          Text(
+            '$unread unread',
+            style: AppTheme.mono(fontSize: 12.5, color: zMeta(context)),
+          ),
+        ],
+        const SizedBox(height: 12),
+        TextField(
+          controller: _searchController,
+          decoration: const InputDecoration(
+            hintText: 'Search',
+            prefixIcon: Icon(Icons.search_rounded),
+          ),
+        ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final compact = zIsCompact(context);
+    final pad = compact ? 16.0 : 24.0;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final side = constraints.maxWidth > 900 + pad * 2
+            ? (constraints.maxWidth - 900) / 2
+            : pad;
+        return ListView.builder(
+          padding: EdgeInsets.fromLTRB(side, compact ? 14 : 20, side, 20),
+          itemCount: 1 + (filteredStudents.isEmpty ? 1 : filteredStudents.length),
+          itemBuilder: (context, index) {
+            if (index == 0) return _buildHeaderBlock(context);
+            if (filteredStudents.isEmpty) {
+              return ZEmpty(
+                icon: Icons.search_off_rounded,
+                title: 'No ${T.v.l(T.v.members)} found',
+                action: _searchController.text.isEmpty
+                    ? null
+                    : OutlinedButton(
+                        onPressed: _searchController.clear,
+                        child: const Text('Clear search'),
+                      ),
+              );
+            }
+
+            final student = filteredStudents[index - 1];
+            final unreadCount = unreadMessages[student.id] ?? 0;
+
+            return Padding(
+              key: ValueKey(student.id),
+              padding: const EdgeInsets.only(bottom: 8),
+              child: _ConversationTile(
+                student: student,
+                unreadCount: unreadCount,
+                onTap: () => _openChat(student),
               ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showHelpDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Help'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildHelpItem(
+                  context,
+                  Icons.search_rounded,
+                  'Search',
+                  'By name or ID.',
+                ),
+                _buildHelpItem(
+                  context,
+                  Icons.mark_chat_unread_outlined,
+                  'Unread',
+                  'Orange badge = unread count.',
+                ),
+                _buildHelpItem(
+                  context,
+                  Icons.chat_bubble_outline_rounded,
+                  'Chat',
+                  'Tap a ${T.v.l(T.v.member)} to open.',
+                ),
+              ],
             ),
           ),
-          Expanded(
-            child:
-                filteredStudents.isEmpty
-                    ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.search_off,
-                            size: context.isMobile ? 48 : 64,
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                          SizedBox(height: context.spacingMd),
-                          Text(
-                            'No students found',
-                            style: TextStyle(
-                              fontSize: context.isMobile ? 14 : 16,
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                    : ListView.builder(
-                      padding: EdgeInsets.symmetric(
-                        vertical: context.spacingSm,
-                      ),
-                      itemCount: filteredStudents.length,
-                      itemBuilder: (context, index) {
-                        final student = filteredStudents[index];
-                        final unreadCount = unreadMessages[student.id] ?? 0;
-
-                        final double begin = (0.1 + index * 0.05).clamp(
-                          0.0,
-                          0.4,
-                        );
-                        final double end = (begin + 0.5).clamp(0.0, 1.0);
-                        final itemAnimation = Tween<Offset>(
-                          begin: const Offset(0, 0.3),
-                          end: Offset.zero,
-                        ).animate(
-                          CurvedAnimation(
-                            parent: _animationController,
-                            curve: Interval(
-                              begin,
-                              end,
-                              curve: Curves.easeOutQuint,
-                            ),
-                          ),
-                        );
-
-                        return SlideTransition(
-                          key: ValueKey(student.id),
-                          position: itemAnimation,
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: context.spacingSm,
-                              vertical: context.isMobile ? 2 : 4,
-                            ),
-                            child: Card(
-                              elevation: 1,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: InkWell(
-                                onTap: () => _openChat(student),
-                                borderRadius: BorderRadius.circular(12),
-                                child: Padding(
-                                  padding: EdgeInsets.symmetric(
-                                    vertical: context.isMobile ? 8 : 12,
-                                    horizontal: context.spacingSm,
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      CircleAvatar(
-                                        backgroundColor: colorScheme.primary,
-                                        radius: context.isMobile ? 20 : 24,
-                                        child: Text(
-                                          student.name[0].toUpperCase(),
-                                          style: TextStyle(
-                                            color: colorScheme.onPrimary,
-                                            fontWeight: FontWeight.bold,
-                                            fontSize:
-                                                context.isMobile ? 14 : 16,
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(width: context.spacingMd),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              student.name,
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize:
-                                                    context.isMobile ? 14 : 16,
-                                              ),
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                            SizedBox(height: context.spacingXs),
-                                            Text(
-                                              student.fatherName != null
-                                                  ? 'Parent: ${student.fatherName}'
-                                                  : (student.sessionIds.isEmpty
-                                                      ? 'No session'
-                                                      : '${student.sessionIds.length} session${student.sessionIds.length == 1 ? '' : 's'}'),
-                                              style: TextStyle(
-                                                fontSize:
-                                                    context.isMobile ? 12 : 14,
-                                                color: colorScheme.onSurface
-                                                    .withOpacity(0.7),
-                                              ),
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      if (unreadCount > 0)
-                                        Container(
-                                          padding: EdgeInsets.all(
-                                            context.isMobile ? 6 : 8,
-                                          ),
-                                          decoration: const BoxDecoration(
-                                            color: Colors.red,
-                                            shape: BoxShape.circle,
-                                          ),
-                                          child: Text(
-                                            unreadCount.toString(),
-                                            style: TextStyle(
-                                              color: colorScheme.onPrimary,
-                                              fontWeight: FontWeight.bold,
-                                              fontSize:
-                                                  context.isMobile ? 10 : 12,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
+        ),
+        actionsAlignment: MainAxisAlignment.end,
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
           ),
         ],
       ),
     );
   }
-  
-  void _showHelpDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (context) => Dialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Padding(
-          padding: EdgeInsets.all(context.spacingMd),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Message Center Help',
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              SizedBox(height: context.spacingMd),
-              
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: context.isDesktop ? 600 : double.infinity),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _buildHelpItem(
-                      Icons.search,
-                      'Search',
-                      'Use the search box to find students by name or registration number.',
-                    ),
-                    _buildHelpItem(
-                      Icons.circle,
-                      'Unread Messages',
-                      'Red badge shows number of unread messages from that student\'s parents.',
-                    ),
-                    _buildHelpItem(
-                      Icons.chat,
-                      'Start Conversation',
-                      'Tap on a student to view and send messages to their parents.',
-                    ),
-                  ],
-                ),
-              ),
-              
-              SizedBox(height: context.spacingMd),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text('Close'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-  
-  Widget _buildHelpItem(IconData icon, String title, String description) {
+
+  Widget _buildHelpItem(
+    BuildContext context,
+    IconData icon,
+    String title,
+    String description,
+  ) {
+    final s = Theme.of(context).colorScheme;
     return Padding(
-      padding: EdgeInsets.only(bottom: context.spacingMd),
+      padding: const EdgeInsets.only(bottom: 16),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 20),
-          SizedBox(width: context.spacingSm),
+          ZIconBox(icon, size: 36),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                    color: s.onSurface,
                   ),
                 ),
-                SizedBox(height: context.spacingXs),
-                Text(description),
+                const SizedBox(height: 3),
+                Text(
+                  description,
+                  style: TextStyle(color: s.onSurfaceVariant, height: 1.4),
+                ),
               ],
             ),
           ),
@@ -382,4 +264,75 @@ class _ChatListScreenState extends State<ChatListScreen> with SingleTickerProvid
       ),
     );
   }
-} 
+}
+
+class _ConversationTile extends StatelessWidget {
+  final Student student;
+  final int unreadCount;
+  final VoidCallback onTap;
+
+  const _ConversationTile({
+    required this.student,
+    required this.unreadCount,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final contact = student.fatherName ?? student.motherName;
+    final shifts = student.sessionIds.length;
+    final label = contact ??
+        (shifts == 0
+            ? 'No ${T.v.l(T.v.shift)}'
+            : '$shifts ${T.v.l(shifts == 1 ? T.v.shift : T.v.shifts)}');
+    final reg = (student.registrationNumber ?? '').trim();
+    final meta = zMeta(context);
+
+    return ZCard(
+      padding: EdgeInsets.zero,
+      radius: 12,
+      onTap: onTap,
+      child: ZListRow(
+        leading: ZAvatar(student.name, size: 36),
+        title: student.name,
+        // One meta line: contact (or shifts) · ID (mono).
+        subtitleWidget: Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(text: label),
+              if (reg.isNotEmpty) ...[
+                const TextSpan(text: ' · '),
+                TextSpan(text: reg, style: AppTheme.mono(fontSize: 12, color: meta)),
+              ],
+            ],
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12.5, color: meta),
+        ),
+        trailing: Padding(
+          padding: const EdgeInsets.only(right: 6),
+          child: unreadCount > 0
+              // Orange = attention: unread messages.
+              ? Container(
+                  constraints: const BoxConstraints(minWidth: 26),
+                  height: 24,
+                  padding: const EdgeInsets.symmetric(horizontal: 7),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: s.primary,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    unreadCount > 99 ? '99+' : '$unreadCount',
+                    style: AppTheme.mono(fontSize: 12, color: s.onPrimary)
+                        .copyWith(fontWeight: FontWeight.w600),
+                  ),
+                )
+              : Icon(Icons.chevron_right_rounded, color: meta),
+        ),
+      ),
+    );
+  }
+}

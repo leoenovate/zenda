@@ -6,9 +6,14 @@ import '../../models/school.dart';
 import '../../models/worker.dart';
 import '../../services/device_enrollment_lookup_service.dart';
 import '../../services/firebase_service.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
+import '../../widgets/admin/enrollment_participant.dart';
+import '../../widgets/admin/person_device_enroll_dialog.dart';
 
+/// Screen for `workers/` records, shown to users as [Vocab.workers].
 class WorkersScreen extends StatefulWidget {
   final List<School> schools;
   final VoidCallback? onDataChanged;
@@ -41,7 +46,6 @@ class _WorkersScreenState extends State<WorkersScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getWorkers(),
@@ -59,7 +63,9 @@ class _WorkersScreenState extends State<WorkersScreen> {
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Error loading workers: $e')));
+      ).showSnackBar(
+        SnackBar(content: Text('Load failed: $e')),
+      );
     }
   }
 
@@ -70,14 +76,6 @@ class _WorkersScreenState extends State<WorkersScreen> {
       if (!mounted) return;
       setState(() => _enrollments = lookup);
     } catch (_) {}
-  }
-
-  /// Active roles available for assignment. The roles list is already
-  /// school-scoped server-side via `getRoles()`; we don't re-filter by
-  /// `appliesTo` because any role can be assigned to any kind, nor by
-  /// strict `schoolId` equality (legacy roles may have empty schoolId).
-  List<Role> _rolesForSchool(String? schoolId) {
-    return _roles.where((role) => role.isActive).toList();
   }
 
   /// Display label for [w]'s role: prefers a lookup of `roleId → Role.name`
@@ -108,144 +106,182 @@ class _WorkersScreenState extends State<WorkersScreen> {
     }).toList();
   }
 
-  List<DropdownMenuItem<String?>> _roleDropdownItems(String? schoolId) {
-    final roles = _rolesForSchool(schoolId);
-    return [
-      const DropdownMenuItem<String?>(
-        value: null,
-        child: Text('No role selected'),
-      ),
-      for (final role in roles)
-        DropdownMenuItem<String?>(value: role.id, child: Text(role.name)),
-    ];
-  }
+  bool _isEnrolled(Worker w) =>
+      w.fingerprintData != null ||
+      _enrollments.findEnrollments([w.employeeId, w.id]).isNotEmpty;
 
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
+    final scoped = _schoolFilter == 'all'
+        ? _workers
+        : _workers.where((w) => w.schoolId == _schoolFilter).toList();
+    final enrollable = filtered.where((w) => w.isActive).toList();
+    final enrolled = enrollable.where(_isEnrolled).length;
+    final v = T.v;
     return AdminListScaffold(
-      title: 'Workers',
-      subtitle:
-          widget.showSchoolFilter
-              ? 'Non-student staff attendance (kitchen, cleaners, security)'
-              : 'Non-student staff attendance',
-      searchHint: 'Search by name, role, or employee ID...',
+      title: adminCountTitle(scoped.length, v.worker, v.workers),
+      searchHint: 'Search name, role or ID',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'Add Worker',
       onAddPressed: () => _showFormDialog(),
+      countLine: enrollable.isEmpty
+          ? null
+          : AdminCountLine([
+              (enrolled, 'enrolled'),
+              (enrolled == enrollable.length
+                  ? null
+                  : enrollable.length - enrolled, 'to enroll'),
+            ]),
       listContent:
           filtered.isEmpty
-              ? const AdminEmptyState(
-                icon: Icons.engineering_outlined,
-                message: 'No workers found',
-              )
-              : AdminListCard(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: filtered.length,
-                  separatorBuilder:
-                      (_, __) => Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                  itemBuilder: (_, i) => _buildRow(filtered[i]),
-                ),
+              ? (_workers.isEmpty
+                  ? ZEmpty(
+                    icon: Icons.engineering_outlined,
+                    title: 'No ${v.l(v.workers)} yet',
+                    action: OutlinedButton.icon(
+                      onPressed: () => _showFormDialog(),
+                      icon: const Icon(Icons.add, size: 18),
+                      label: Text('Add ${v.l(v.worker)}'),
+                    ),
+                  )
+                  : ZEmpty(
+                    icon: Icons.search_off_rounded,
+                    title: 'No matches',
+                    action: OutlinedButton(
+                      onPressed: () => setState(() {
+                        _searchQuery = '';
+                        _schoolFilter = 'all';
+                      }),
+                      child: const Text('Clear filters'),
+                    ),
+                  ))
+              : ZListCard(
+                children: [
+                  for (final w in filtered)
+                    KeyedSubtree(
+                      key: ValueKey(w.id ?? w.name),
+                      child: _buildRow(w),
+                    ),
+                ],
               ),
     );
   }
 
+  /// avatar · name / `role · ID` · Enrolled or Enroll · ⋮
   Widget _buildRow(Worker w) {
-    final schoolName =
-        widget.schools
-            .firstWhere(
-              (s) => s.id == w.schoolId,
-              orElse: () => const School(name: 'Unknown school'),
-            )
-            .name;
+    final schoolName = widget.schools
+        .where((s) => s.id == w.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
+    final hits = _enrollments.findEnrollments([w.employeeId, w.id]);
+    final enrolled = _isEnrolled(w);
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(
-            backgroundColor: Colors.teal.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              w.name.isNotEmpty ? w.name[0].toUpperCase() : '?',
-              style: const TextStyle(
-                color: Colors.teal,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+    return AdminPersonRow(
+      onTap: () => _showFormDialog(worker: w),
+      name: w.name,
+      meta: [
+        _roleLabel(w) ?? 'No role',
+        if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
+      ],
+      code: w.employeeId,
+      trailing: w.isActive
+          ? EnrollTrailing(
+              enrolled: enrolled,
+              enrollments: hits,
+              onEnroll: () => _enroll(w),
+            )
+          : const ZTag('Inactive', tone: ZTone.warn),
+      menu: [
+        if (enrolled && w.isActive)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(w),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  w.name,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    if (widget.showSchoolFilter && widget.schools.length > 1)
-                      schoolName,
-                    if ((_roleLabel(w) ?? '').isNotEmpty) _roleLabel(w)!,
-                    if (w.employeeId != null) 'ID: ${w.employeeId}',
-                    if (w.fingerprintData != null) 'Fingerprint on file',
-                  ].where((s) => s.isNotEmpty).join(' · '),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Builder(
-            builder: (_) {
-              final hits = _enrollments.findEnrollments([w.employeeId, w.id]);
-              if (hits.isEmpty) return const SizedBox.shrink();
-              return Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: EnrolledBadge(enrollments: hits),
-              );
-            },
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.edit,
-              size: 18,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-            onPressed: () => _showFormDialog(worker: w),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _confirmDelete(w),
-          ),
-        ],
-      ),
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(w),
+        ),
+      ],
     );
   }
 
-  void _showFormDialog({Worker? worker}) {
+  /// Person-first fingerprint enrollment: Enroll → tap a device (2 taps).
+  Future<void> _enroll(Worker w) async {
+    if (!w.isActive) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${w.name} is inactive')),
+      );
+      return;
+    }
+    final result = await enrollPersonOnDevice(
+      context,
+      participant: EnrollmentParticipant.fromWorker(w),
+      schoolId: w.schoolId,
+    );
+    if (result == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${w.name} enrolled')),
+    );
+    unawaited(_loadEnrollments());
+  }
+
+  Future<void> _showFormDialog({Worker? worker}) async {
+    final saved = await showWorkerFormDialog(
+      context,
+      worker: worker,
+      schools: widget.schools,
+      roles: _roles,
+    );
+    if (!saved || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _confirmDelete(Worker w) async {
+    final deleted = await confirmDeleteWorker(context, w);
+    if (!deleted || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+}
+
+/// Add / edit form for a `workers/` record (shown as [Vocab.worker]).
+/// Shared by the workers screen and the People page. Resolves to true once
+/// the record was saved.
+Future<bool> showWorkerFormDialog(
+  BuildContext context, {
+  Worker? worker,
+  required List<School> schools,
+  required List<Role> roles,
+}) async {
+    final v = T.v;
+    // Active roles available for assignment. The roles list is already
+    // school-scoped server-side via `getRoles()`; we don't re-filter by
+    // `appliesTo` because any role can be assigned to any kind, nor by
+    // strict `schoolId` equality (legacy roles may have empty schoolId).
+    List<Role> rolesForSchool(String? schoolId) =>
+        roles.where((role) => role.isActive).toList();
+    List<DropdownMenuItem<String?>> roleDropdownItems(String? schoolId) => [
+      const DropdownMenuItem<String?>(
+        value: null,
+        child: Text('No role'),
+      ),
+      for (final role in rolesForSchool(schoolId))
+        DropdownMenuItem<String?>(value: role.id, child: Text(role.name)),
+    ];
+
     final nameController = TextEditingController(text: worker?.name ?? '');
     final employeeIdController = TextEditingController(
       text: worker?.employeeId ?? '',
@@ -258,15 +294,15 @@ class _WorkersScreenState extends State<WorkersScreen> {
     bool isSaving = false;
     final isEdit = worker != null;
 
-    if (schoolId == null && widget.schools.isNotEmpty) {
-      schoolId = widget.schools.first.id;
+    if (schoolId == null && schools.isNotEmpty) {
+      schoolId = schools.first.id;
     }
     if (selectedRoleId != null &&
-        !_rolesForSchool(schoolId).any((r) => r.id == selectedRoleId)) {
+        !rolesForSchool(schoolId).any((r) => r.id == selectedRoleId)) {
       selectedRoleId = null;
     }
 
-    showDialog(
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder:
@@ -275,7 +311,7 @@ class _WorkersScreenState extends State<WorkersScreen> {
                 (dialogCtx, setStateDialog) => AlertDialog(
                   backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
                   title: Text(
-                    isEdit ? 'Edit Worker' : 'Add Worker',
+                    isEdit ? 'Edit ${v.l(v.worker)}' : 'Add ${v.l(v.worker)}',
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.onSurface,
                     ),
@@ -292,16 +328,16 @@ class _WorkersScreenState extends State<WorkersScreen> {
                               color: Theme.of(context).colorScheme.onSurface,
                             ),
                             decoration: adminInputDecoration(
-                              'Full Name',
+                              'Name',
                               required: true,
                             ),
                           ),
                           const SizedBox(height: 16),
-                          if (widget.schools.length > 1) ...[
+                          if (schools.length > 1) ...[
                             DropdownButtonFormField<String?>(
                               initialValue: schoolId,
                               decoration: adminInputDecoration(
-                                'School',
+                                v.org,
                                 required: true,
                               ),
                               dropdownColor:
@@ -310,7 +346,7 @@ class _WorkersScreenState extends State<WorkersScreen> {
                                 color: Theme.of(context).colorScheme.onSurface,
                               ),
                               items:
-                                  widget.schools
+                                  schools
                                       .map(
                                         (s) => DropdownMenuItem<String?>(
                                           value: s.id,
@@ -322,7 +358,7 @@ class _WorkersScreenState extends State<WorkersScreen> {
                                   (v) => setStateDialog(() {
                                     schoolId = v;
                                     if (selectedRoleId != null &&
-                                        !_rolesForSchool(schoolId).any(
+                                        !rolesForSchool(schoolId).any(
                                           (r) => r.id == selectedRoleId,
                                         )) {
                                       selectedRoleId = null;
@@ -350,7 +386,7 @@ class _WorkersScreenState extends State<WorkersScreen> {
                             style: TextStyle(
                               color: Theme.of(context).colorScheme.onSurface,
                             ),
-                            items: _roleDropdownItems(schoolId),
+                            items: roleDropdownItems(schoolId),
                             onChanged: (v) =>
                                 setStateDialog(() => selectedRoleId = v),
                           ),
@@ -376,7 +412,6 @@ class _WorkersScreenState extends State<WorkersScreen> {
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             value: isActive,
-                            activeColor: Theme.of(context).colorScheme.primary,
                             title: Text(
                               'Active',
                               style: TextStyle(
@@ -409,9 +444,9 @@ class _WorkersScreenState extends State<WorkersScreen> {
                                 if (nameController.text.trim().isEmpty ||
                                     schoolId == null) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
+                                    SnackBar(
                                       content: Text(
-                                        'Name and school are required',
+                                        'Name and ${v.l(v.org)} required',
                                       ),
                                     ),
                                   );
@@ -447,52 +482,53 @@ class _WorkersScreenState extends State<WorkersScreen> {
                                   } else {
                                     await FirebaseService.addWorker(updated);
                                   }
-                                  if (!mounted) return;
-                                  Navigator.pop(dialogCtx);
+                                  if (!dialogCtx.mounted) return;
+                                  Navigator.pop(dialogCtx, true);
+                                  if (!context.mounted) return;
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(
                                       content: Text(
                                         isEdit
-                                            ? 'Worker updated'
-                                            : 'Worker added',
+                                            ? '${v.worker} updated'
+                                            : '${v.worker} added',
                                       ),
                                     ),
                                   );
-                                  await _load();
-                                  widget.onDataChanged?.call();
                                 } catch (e) {
-                                  setStateDialog(() => isSaving = false);
+                                  if (dialogCtx.mounted) {
+                                    setStateDialog(() => isSaving = false);
+                                  }
+                                  if (!context.mounted) return;
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(content: Text('Error: $e')),
                                   );
                                 }
                               },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Theme.of(context).colorScheme.primary,
-                        foregroundColor: Colors.white,
-                      ),
                       child: Text(
-                        isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add'),
+                        isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Add'),
                       ),
                     ),
                   ],
                 ),
           ),
     );
-  }
+    return saved == true;
+}
 
-  void _confirmDelete(Worker w) {
-    showDialog(
+/// Confirm + delete a `workers/` record. Resolves to true once deleted.
+Future<bool> confirmDeleteWorker(BuildContext context, Worker w) async {
+    final v = T.v;
+    final deleted = await showDialog<bool>(
       context: context,
       builder:
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Delete Worker',
+              'Delete ${w.name}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Delete "${w.name}"? This action cannot be undone.',
+              "This can't be undone.",
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -511,27 +547,27 @@ class _WorkersScreenState extends State<WorkersScreen> {
                 onPressed: () async {
                   try {
                     await FirebaseService.deleteWorker(w.id!);
-                    if (!mounted) return;
-                    Navigator.pop(dialogCtx);
+                    if (!dialogCtx.mounted) return;
+                    Navigator.pop(dialogCtx, true);
+                    if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Worker deleted')),
+                      SnackBar(content: Text('${v.worker} deleted')),
                     );
-                    await _load();
-                    widget.onDataChanged?.call();
                   } catch (e) {
+                    if (!context.mounted) return;
                     ScaffoldMessenger.of(
                       context,
                     ).showSnackBar(SnackBar(content: Text('Error: $e')));
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),
             ],
           ),
     );
-  }
+    return deleted == true;
 }

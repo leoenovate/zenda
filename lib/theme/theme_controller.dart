@@ -9,7 +9,7 @@ class ThemeController extends ChangeNotifier {
   static const String _modeKey = 'pref.theme_mode';
   static const String _primaryKey = 'pref.theme_primary';
 
-  ThemeMode _mode = ThemeMode.dark;
+  ThemeMode _mode = ThemeMode.light;
   AppPrimary _primary = AppPrimary.orange;
   bool _loaded = false;
 
@@ -34,7 +34,7 @@ class ThemeController extends ChangeNotifier {
       if (modeStr != null) {
         _mode = ThemeMode.values.firstWhere(
           (m) => m.name == modeStr,
-          orElse: () => ThemeMode.dark,
+          orElse: () => ThemeMode.light,
         );
       }
 

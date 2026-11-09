@@ -3,14 +3,18 @@ import 'package:flutter/material.dart';
 import '../../models/school.dart';
 import '../../models/student.dart';
 import '../../services/firebase_service.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
+import '../../widgets/admin/enrolled_badge.dart';
 import '../../widgets/admin/student_attendance_dialog.dart';
+import '../../widgets/admin/student_fingerprint_dialog.dart';
 import '../../widgets/student_form/add_student_dialog.dart';
 import '../../widgets/student_form/student_form_stepper.dart';
 
-/// Admin-list style screen for managing students. Reuses the existing
-/// `AddStudentDialog` and `StudentFormStepper` for create/edit, plus an
-/// inline attendance viewer.
+/// Admin-list style screen for managing `students/` records (shown to users
+/// as [Vocab.members]). Reuses the existing `AddStudentDialog` and
+/// `StudentFormStepper` for create/edit, plus an inline attendance viewer.
 class StudentsScreen extends StatefulWidget {
   final List<School> schools;
   final VoidCallback? onDataChanged;
@@ -41,7 +45,6 @@ class _StudentsScreenState extends State<StudentsScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final students = await FirebaseService.getStudents();
       if (!mounted) return;
@@ -53,7 +56,7 @@ class _StudentsScreenState extends State<StudentsScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading students: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
@@ -78,145 +81,170 @@ class _StudentsScreenState extends State<StudentsScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
+    final enrolled = filtered.where((s) => s.fingerprintData != null).length;
+    final v = T.v;
+    const genders = ['all', 'F', 'M'];
     return AdminListScaffold(
-      title: 'Students',
-      subtitle: 'Manage student records, attendance and contacts',
-      searchHint: 'Search by name, registration, or phone...',
+      title: adminCountTitle(_students.length, v.member, v.members),
+      searchHint: 'Search name, ID or phone',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      extraFilters: [
-        FilterOption(
-          value: _genderFilter,
-          items: const [
-            DropdownMenuItem(value: 'all', child: Text('All genders')),
-            DropdownMenuItem(value: 'M', child: Text('Male')),
-            DropdownMenuItem(value: 'F', child: Text('Female')),
-          ],
-          onChanged: (v) => setState(() => _genderFilter = v ?? 'all'),
-        ),
-      ],
-      addButtonLabel: 'Add Student',
+      chips: _students.isEmpty
+          ? null
+          : ZFilterChips(
+              labels: const ['Everyone', 'Female', 'Male'],
+              selected: genders.indexOf(_genderFilter).clamp(0, 2),
+              onSelected: (i) => setState(() => _genderFilter = genders[i]),
+            ),
+      countLine: filtered.isEmpty
+          ? null
+          : AdminCountLine([
+              (enrolled, 'enrolled'),
+              (enrolled == filtered.length
+                  ? null
+                  : filtered.length - enrolled, 'to enroll'),
+            ]),
       onAddPressed: _addStudent,
       listContent: filtered.isEmpty
-          ? const AdminEmptyState(
-              icon: Icons.school_outlined,
-              message: 'No students found',
-            )
-          : AdminListCard(
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) => Divider(
-                  height: 1,
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
-            ),
-    );
-  }
-
-  Widget _buildRow(Student student) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final initial =
-        student.name.isNotEmpty ? student.name[0].toUpperCase() : '?';
-    final subtitleParts = <String>[
-      if ((student.registrationNumber ?? '').isNotEmpty)
-        student.registrationNumber!,
-      if (student.sessionIds.isNotEmpty)
-        '${student.sessionIds.length} session${student.sessionIds.length == 1 ? '' : 's'}',
-      if ((student.fatherPhone ?? '').isNotEmpty) student.fatherPhone!,
-    ];
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(
-            backgroundColor: colorScheme.primary.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              initial,
-              style: TextStyle(
-                color: colorScheme.primary,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          ? (_students.isEmpty
+              ? ZEmpty(
+                  icon: Icons.groups_outlined,
+                  title: 'No ${v.l(v.members)} yet',
+                  action: OutlinedButton.icon(
+                    onPressed: _addStudent,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text('Add ${v.l(v.member)}'),
+                  ),
+                )
+              : ZEmpty(
+                  icon: Icons.search_off_rounded,
+                  title: 'No matches',
+                  action: OutlinedButton(
+                    onPressed: () => setState(() {
+                      _searchQuery = '';
+                      _genderFilter = 'all';
+                    }),
+                    child: const Text('Clear filters'),
+                  ),
+                ))
+          : ZListCard(
               children: [
-                Text(
-                  student.name,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
+                for (final s in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(s.id ?? s.name),
+                    child: _buildRow(s),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitleParts.isEmpty ? '—' : subtitleParts.join(' · '),
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
               ],
             ),
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.visibility_outlined,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            tooltip: 'View attendance',
-            onPressed: () => _viewAttendance(student),
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.edit,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            tooltip: 'Edit',
-            onPressed: () => _editStudent(student),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            tooltip: 'Delete',
-            onPressed: () => _confirmDelete(student),
-          ),
-        ],
-      ),
     );
   }
 
-  void _addStudent() {
-    showDialog(
+  /// avatar · name / `N shifts · REG-NO` · Enrolled or Enroll · ⋮
+  Widget _buildRow(Student student) {
+    final v = T.v;
+    final sessions = student.sessionIds.length;
+    final enrolled = student.fingerprintData != null;
+
+    return AdminPersonRow(
+      onTap: () => _editStudent(student),
+      name: student.name,
+      meta: [
+        if (sessions > 0) '$sessions ${v.l(sessions == 1 ? v.shift : v.shifts)}',
+      ],
+      code: student.registrationNumber,
+      trailing: EnrollTrailing(
+        enrolled: enrolled,
+        onEnroll: () => _enroll(student),
+      ),
+      menu: [
+        AdminRowMenuItem(
+          label: 'Attendance',
+          icon: Icons.event_note_outlined,
+          onSelected: () => _viewAttendance(student),
+        ),
+        if (enrolled)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(student),
+          ),
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(student),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _addStudent() async {
+    final added = await showAddStudentDialog(context);
+    if (!added || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _editStudent(Student student) async {
+    final saved = await showEditStudentDialog(context, student);
+    if (!saved || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _confirmDelete(Student student) async {
+    final deleted = await confirmDeleteStudent(context, student);
+    if (!deleted || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  /// Fingerprint capture on the connected sensor: Enroll → Scan (2 taps,
+  /// saved automatically once captured).
+  Future<void> _enroll(Student student) async {
+    final saved = await showStudentFingerprintDialog(
       context: context,
-      builder: (_) => AddStudentDialog(
-        onStudentAdded: (s) async {
-          await _load();
-          widget.onDataChanged?.call();
-        },
-      ),
+      student: student,
     );
+    if (!saved || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Fingerprint saved')),
+    );
+    await _load();
+    widget.onDataChanged?.call();
   }
 
-  void _editStudent(Student student) {
+  void _viewAttendance(Student student) {
+    showStudentAttendanceDialog(context, student);
+  }
+}
+
+/// Opens the existing add-[Vocab.member] stepper. Resolves to true when a
+/// record was created.
+Future<bool> showAddStudentDialog(BuildContext context) async {
+  var added = false;
+  await showDialog<void>(
+    context: context,
+    builder: (_) => AddStudentDialog(onStudentAdded: (_) => added = true),
+  );
+  return added;
+}
+
+/// Edit form for a `students/` record (shown as [Vocab.member]). Shared by
+/// the members screen and the People page. Resolves to true once saved.
+Future<bool> showEditStudentDialog(
+  BuildContext context,
+  Student student,
+) async {
+    final v = T.v;
     final formData = <String, dynamic>{
       'name': student.name,
       'registrationNumber': student.registrationNumber ?? '',
@@ -236,15 +264,21 @@ class _StudentsScreenState extends State<StudentsScreen> {
       'fingerprintTimestamp': student.fingerprintTimestamp,
     };
 
-    showDialog(
+    final saved = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         title: Row(
           children: [
-            const Text('Edit Student'),
-            const Spacer(),
+            Expanded(
+              child: Text(
+                'Edit ${v.l(v.member)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
             IconButton(
               icon: const Icon(Icons.close),
+              tooltip: 'Close',
               onPressed: () => Navigator.pop(dialogCtx),
             ),
           ],
@@ -277,14 +311,14 @@ class _StudentsScreenState extends State<StudentsScreen> {
                   'fingerprintTimestamp':
                       studentData['fingerprintTimestamp'],
                 });
-                if (!mounted) return;
-                Navigator.pop(dialogCtx);
+                if (!dialogCtx.mounted) return;
+                Navigator.pop(dialogCtx, true);
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Student updated')),
+                  SnackBar(content: Text('${v.member} updated')),
                 );
-                await _load();
-                widget.onDataChanged?.call();
               } catch (e) {
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Error: $e')),
                 );
@@ -294,15 +328,18 @@ class _StudentsScreenState extends State<StudentsScreen> {
         ),
       ),
     );
-  }
+    return saved == true;
+}
 
-  void _confirmDelete(Student student) {
-    showDialog(
+/// Confirm + delete a `students/` record. Resolves to true once deleted.
+Future<bool> confirmDeleteStudent(BuildContext context, Student student) async {
+    final v = T.v;
+    final deleted = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
-        title: const Text('Delete Student'),
+        title: Text('Delete ${student.name}?'),
         content: Text(
-          'Delete "${student.name}"? This action cannot be undone.',
+          "This can't be undone.",
           style: TextStyle(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -316,34 +353,30 @@ class _StudentsScreenState extends State<StudentsScreen> {
             onPressed: () async {
               try {
                 if (student.id == null) {
-                  throw Exception('Student ID not found');
+                  throw Exception('${v.member} ID not found');
                 }
                 await FirebaseService.deleteStudent(student.id!);
-                if (!mounted) return;
-                Navigator.pop(dialogCtx);
+                if (!dialogCtx.mounted) return;
+                Navigator.pop(dialogCtx, true);
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Student deleted')),
+                  SnackBar(content: Text('${v.member} deleted')),
                 );
-                await _load();
-                widget.onDataChanged?.call();
               } catch (e) {
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Error: $e')),
                 );
               }
             },
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             child: const Text('Delete'),
           ),
         ],
       ),
     );
-  }
-
-  void _viewAttendance(Student student) {
-    showStudentAttendanceDialog(context, student);
-  }
+    return deleted == true;
 }

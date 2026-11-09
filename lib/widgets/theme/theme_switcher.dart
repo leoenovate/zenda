@@ -4,13 +4,14 @@ import 'package:provider/provider.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/theme_controller.dart';
 
-/// A compact theme switcher for AppBar [AppBar.actions]:
-/// * tap the mode button to flip light <-> dark
-/// * tap the palette button to choose a primary hue (teal or orange)
+/// A compact theme switcher, styled as a hairline pill that sits on the ink
+/// app bar / sidebar (cream controls) or on a cream page (ink controls):
+/// * the sun/moon button flips light <-> dark
+/// * the swatch button opens a menu to choose the accent hue (orange or teal)
 class ThemeSwitcher extends StatelessWidget {
-  /// When true, controls are rendered in the AppBar's `onPrimary` color.
-  /// When false, controls adopt the ambient foreground color (useful on light
-  /// scaffolds without a colored AppBar).
+  /// When true, controls are drawn in the app bar's foreground colour (cream on
+  /// ink). When false, they adopt the ambient `onSurface` colour (useful on
+  /// cream scaffolds without a coloured app bar).
   final bool onAppBar;
   final bool compact;
 
@@ -20,119 +21,133 @@ class ThemeSwitcher extends StatelessWidget {
   Widget build(BuildContext context) {
     final controller = context.watch<ThemeController>();
     final theme = Theme.of(context);
-    final controlColor =
+    final scheme = theme.colorScheme;
+    final fg =
         onAppBar
-            ? theme.appBarTheme.foregroundColor ?? theme.colorScheme.onPrimary
-            : theme.colorScheme.onSurface;
-    final modeLabel = controller.isDarkResolved ? 'Light' : 'Dark';
+            ? theme.appBarTheme.foregroundColor ?? AppColors.cream
+            : scheme.onSurface;
+    final border = onAppBar ? fg.withValues(alpha: 0.22) : scheme.outlineVariant;
+    final fill = onAppBar ? fg.withValues(alpha: 0.06) : scheme.surface;
+    final isDark = controller.isDarkResolved;
+    // Tap targets stay >= 34px; `compact` only trims the icons and the pill.
+    const btn = 34.0;
+    final swatch = controller.primary == AppPrimary.teal ? AppColors.tealDark : AppColors.burntOrange;
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        TextButton(
-          style: TextButton.styleFrom(
-            foregroundColor: controlColor,
-            minimumSize: compact ? const Size(44, 36) : const Size(56, 40),
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+    return Container(
+      height: btn + (compact ? 2 : 6),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 1 : 3),
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: btn,
+            height: btn,
+            child: IconButton(
+              tooltip: isDark ? 'Switch to light mode' : 'Switch to dark mode',
+              padding: EdgeInsets.zero,
+              iconSize: compact ? 16 : 18,
+              style: IconButton.styleFrom(
+                foregroundColor: fg,
+                shape: const CircleBorder(),
+                hoverColor: fg.withValues(alpha: 0.08),
+              ),
+              icon: Icon(isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
+              onPressed: () => controller.toggleMode(),
+            ),
           ),
-          child: Text(modeLabel),
-          onPressed: () => controller.toggleMode(),
-        ),
-        PopupMenuButton<AppPrimary>(
-          tooltip: 'Primary color',
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-            child: Text(
-              'Color',
-              style: TextStyle(
-                color: controlColor,
-                fontWeight: FontWeight.w600,
+          Container(width: 1, height: btn * 0.5, color: border),
+          PopupMenuButton<AppPrimary>(
+            tooltip: 'Accent colour',
+            position: PopupMenuPosition.under,
+            onSelected: (p) => controller.setPrimary(p),
+            itemBuilder:
+                (context) => [
+                  _paletteItem(
+                    context,
+                    value: AppPrimary.orange,
+                    label: 'Orange',
+                    swatch: AppColors.burntOrange,
+                    selected: controller.primary == AppPrimary.orange,
+                  ),
+                  _paletteItem(
+                    context,
+                    value: AppPrimary.teal,
+                    label: 'Teal',
+                    swatch: AppColors.tealDark,
+                    selected: controller.primary == AppPrimary.teal,
+                  ),
+                ],
+            child: SizedBox(
+              width: btn,
+              height: btn,
+              child: Center(
+                child: Container(
+                  width: compact ? 14 : 16,
+                  height: compact ? 14 : 16,
+                  decoration: BoxDecoration(
+                    color: swatch,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: fg.withValues(alpha: 0.85), width: 1.5),
+                  ),
+                ),
               ),
             ),
           ),
-          position: PopupMenuPosition.under,
-          onSelected: (p) => controller.setPrimary(p),
-          itemBuilder:
-              (context) => [
-                _paletteItem(
-                  value: AppPrimary.teal,
-                  label: 'Teal primary',
-                  swatch: AppColors.tealDark,
-                  accent: AppColors.orangeMid,
-                  selected: controller.primary == AppPrimary.teal,
-                ),
-                _paletteItem(
-                  value: AppPrimary.orange,
-                  label: 'Orange primary',
-                  swatch: AppColors.orangeDark,
-                  accent: AppColors.tealMid,
-                  selected: controller.primary == AppPrimary.orange,
-                ),
-              ],
-        ),
-      ],
+        ],
+      ),
     );
   }
 
-  PopupMenuItem<AppPrimary> _paletteItem({
+  PopupMenuItem<AppPrimary> _paletteItem(
+    BuildContext context, {
     required AppPrimary value,
     required String label,
     required Color swatch,
-    required Color accent,
     required bool selected,
   }) {
+    final scheme = Theme.of(context).colorScheme;
     return PopupMenuItem<AppPrimary>(
       value: value,
       child: Row(
         children: [
-          _Swatch(primary: swatch, accent: accent),
+          _Swatch(primary: swatch),
           const SizedBox(width: 12),
-          Expanded(child: Text(label)),
-          if (selected)
-            Text('Selected', style: TextStyle(fontSize: 12, color: swatch)),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(fontWeight: selected ? FontWeight.w700 : FontWeight.w500),
+            ),
+          ),
+          if (selected) Icon(Icons.check_rounded, size: 18, color: scheme.onSurface),
         ],
       ),
     );
   }
 }
 
+/// Two-tone swatch: the accent next to ink, as it will look in the app.
 class _Swatch extends StatelessWidget {
   final Color primary;
-  final Color accent;
-  const _Swatch({required this.primary, required this.accent});
+  const _Swatch({required this.primary});
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: 28,
-      height: 20,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
-                color: primary,
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
-          ),
-          Positioned(
-            right: 0,
-            top: 0,
-            bottom: 0,
-            child: Container(
-              width: 12,
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: const BorderRadius.only(
-                  topRight: Radius.circular(4),
-                  bottomRight: Radius.circular(4),
-                ),
-              ),
-            ),
-          ),
-        ],
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(99),
+      child: SizedBox(
+        width: 30,
+        height: 18,
+        child: Row(
+          children: [
+            Expanded(child: ColoredBox(color: primary)),
+            const Expanded(child: ColoredBox(color: AppColors.ink)),
+          ],
+        ),
       ),
     );
   }

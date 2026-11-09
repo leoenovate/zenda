@@ -1,4 +1,5 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
+import '../../../theme/zenda_ui.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
 
@@ -7,10 +8,10 @@ class FingerprintStep extends StatefulWidget {
   final Function(String, dynamic) onChanged;
 
   const FingerprintStep({
-    Key? key,
+    super.key,
     required this.formData,
     required this.onChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<FingerprintStep> createState() => _FingerprintStepState();
@@ -90,31 +91,44 @@ class _FingerprintStepState extends State<FingerprintStep> {
       builder: (context) => WillPopScope(
         onWillPop: () async => false,
         child: AlertDialog(
-          title: const Text('Fingerprint Scanner'),
+          title: const Text('Fingerprint'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(
-                Icons.fingerprint,
-                size: 72,
-                color: Colors.blue,
+              Container(
+                width: 104,
+                height: 104,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surfaceContainer,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.fingerprint,
+                  size: 60,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 18),
               const Text(
-                'Put your finger on the sensor',
+                'Place finger on sensor',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 16),
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
-              const SizedBox(height: 24),
-              const CircularProgressIndicator(),
+              const SizedBox(height: 22),
+              const SizedBox(
+                width: 220,
+                child: LinearProgressIndicator(
+                  minHeight: 4,
+                  borderRadius: BorderRadius.all(Radius.circular(99)),
+                ),
+              ),
             ],
           ),
+          actionsAlignment: MainAxisAlignment.end,
           actions: [
-            TextButton(
+            // Cancel is not destructive: standard outlined button.
+            OutlinedButton(
               onPressed: _cancelFingerprintScan,
-              style: TextButton.styleFrom(
-                foregroundColor: Colors.red,
-              ),
               child: const Text('Cancel'),
             ),
           ],
@@ -169,7 +183,7 @@ class _FingerprintStepState extends State<FingerprintStep> {
           print('[Fingerprint] Error in Firestore listener: $error');
           _timeoutTimer?.cancel();
           setState(() {
-            _errorMessage = 'Error connecting to fingerprint scanner';
+            _errorMessage = 'Scanner not reachable';
             _isScanning = false;
           });
           Navigator.pop(context);
@@ -184,71 +198,107 @@ class _FingerprintStepState extends State<FingerprintStep> {
       Navigator.pop(context);
       setState(() {
         _isScanning = false;
-        _errorMessage = 'Fingerprint scan timed out. Please try again.';
+        _errorMessage = 'Timed out. Try again.';
       });
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final captured = widget.formData['fingerprintData'] != null;
+    final good = ZToneColors.of(context, ZTone.good);
+    final bad = ZToneColors.of(context, ZTone.bad);
+
+    final Color ring = _isScanning
+        ? s.primary
+        : captured
+            ? good.fg
+            : s.outlineVariant;
+    final Color iconBg = _isScanning
+        ? s.primaryContainer
+        : captured
+            ? good.bg
+            : s.surfaceContainer;
+    final Color iconFg = _isScanning
+        ? s.primary
+        : captured
+            ? good.fg
+            : s.onSurfaceVariant;
+
     return Column(
       children: [
-        const SizedBox(height: 20),
+        const SizedBox(height: 4),
         if (_errorMessage != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 16),
-            child: Text(
-              _errorMessage!,
-              style: const TextStyle(
-                color: Colors.red,
-                fontSize: 14,
-              ),
-              textAlign: TextAlign.center,
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: bad.bg,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.error_outline_rounded, color: bad.fg, size: 18),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _errorMessage!,
+                    style: TextStyle(color: bad.fg, fontSize: 13.5),
+                  ),
+                ),
+              ],
             ),
           ),
         Center(
           child: Material(
-            color: Colors.transparent,
+            color: s.surface,
+            shape: CircleBorder(side: BorderSide(color: ring, width: 2)),
+            clipBehavior: Clip.antiAlias,
             child: InkWell(
               onTap: _isScanning ? null : () {
                 print('[Fingerprint] Fingerprint scan button clicked');
                 _startFingerprintScan();
               },
-              borderRadius: BorderRadius.circular(120),
-              child: Container(
-                width: 240,
-                height: 240,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: Colors.blue,
-                    width: 2,
-                  ),
-                ),
+              customBorder: const CircleBorder(),
+              child: SizedBox(
+                width: 184,
+                height: 184,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(
-                      Icons.fingerprint,
-                      size: 64,
-                      color: Colors.grey[600],
+                    Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
+                      child: Icon(
+                        captured && !_isScanning
+                            ? Icons.verified_rounded
+                            : Icons.fingerprint,
+                        size: 44,
+                        color: iconFg,
+                      ),
                     ),
-                    const SizedBox(height: 16),
-                    Text(
-                      _isScanning 
-                        ? 'Scanning...' 
-                        : widget.formData['fingerprintData'] != null
-                          ? 'Fingerprint captured'
-                          : 'Click to scan fingerprint',
-                      style: TextStyle(
-                        color: _isScanning 
-                          ? Colors.blue
-                          : widget.formData['fingerprintData'] != null
-                            ? Colors.green
-                            : Colors.grey[800],
-                        fontSize: 16,
-                        fontWeight: FontWeight.w500,
+                    const SizedBox(height: 12),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: Text(
+                        _isScanning
+                          ? 'Scanning…'
+                          : captured
+                            ? 'Captured'
+                            : 'Tap to scan',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: _isScanning
+                            ? s.primary
+                            : captured
+                              ? good.fg
+                              : s.onSurface,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],
@@ -257,20 +307,17 @@ class _FingerprintStepState extends State<FingerprintStep> {
             ),
           ),
         ),
-        const SizedBox(height: 20),
-        if (widget.formData['fingerprintData'] != null)
+        const SizedBox(height: 14),
+        if (captured)
           OutlinedButton.icon(
             onPressed: _isScanning ? null : () {
               print('[Fingerprint] Scan Again button clicked');
               _startFingerprintScan();
             },
-            icon: const Icon(Icons.refresh),
-            label: const Text('Scan Again'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: Colors.blue,
-            ),
+            icon: const Icon(Icons.refresh_rounded, size: 18),
+            label: const Text('Rescan'),
           ),
       ],
     );
   }
-} 
+}

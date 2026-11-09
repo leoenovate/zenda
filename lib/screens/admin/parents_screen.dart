@@ -1,9 +1,12 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 import '../../models/school.dart';
 import '../../models/parent.dart' as app_parent;
 import '../../services/firebase_service.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 
+/// Screen for `parents/` records, shown to users as [Vocab.contacts].
 class ParentsScreen extends StatefulWidget {
   final List<School> schools;
   final VoidCallback? onDataChanged;
@@ -34,7 +37,6 @@ class _ParentsScreenState extends State<ParentsScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final parents = await FirebaseService.getParents();
       if (!mounted) return;
@@ -46,7 +48,7 @@ class _ParentsScreenState extends State<ParentsScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading parents: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
@@ -57,7 +59,9 @@ class _ParentsScreenState extends State<ParentsScreen> {
       final created = await FirebaseService.syncParentsFromStudents();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Synced $created parent records from students')),
+        SnackBar(
+          content: Text('Synced $created'),
+        ),
       );
       await _load();
     } catch (e) {
@@ -87,150 +91,170 @@ class _ParentsScreenState extends State<ParentsScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
+    final scoped = _schoolFilter == 'all'
+        ? _parents
+        : _parents.where((p) => p.schoolId == _schoolFilter).toList();
+    final needsReview = filtered.where(_needsReview).length;
+
+    final v = T.v;
     return AdminListScaffold(
-      title: 'Parents',
-      subtitle: widget.showSchoolFilter
-          ? 'Parent contacts derived from student records'
-          : 'Parent contacts for your school',
-      searchHint: 'Search by name, phone, or email...',
+      title: adminCountTitle(scoped.length, v.contact, v.contacts),
+      searchHint: 'Search name or phone',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'Add Parent',
       onAddPressed: () => _showFormDialog(),
-      headerExtras: OutlinedButton.icon(
-        onPressed: _isSyncing ? null : _syncFromStudents,
-        icon: _isSyncing
-            ? const SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Icon(Icons.sync, size: 18),
-        label: Text(_isSyncing ? 'Syncing...' : 'Sync from students'),
-        style: OutlinedButton.styleFrom(
-          foregroundColor: Theme.of(context).colorScheme.primary,
-          side: BorderSide(color: Theme.of(context).colorScheme.primary),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      countLine: needsReview == 0
+          ? null
+          : AdminCountLine([(needsReview, 'need review')]),
+      headerExtras: Tooltip(
+        message: 'Create ${v.l(v.contacts)} from ${v.l(v.member)} records',
+        child: OutlinedButton.icon(
+          onPressed: _isSyncing ? null : _syncFromStudents,
+          icon: _isSyncing
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.sync_rounded, size: 18),
+          label: Text(_isSyncing ? 'Syncing…' : 'Sync'),
         ),
       ),
       listContent: filtered.isEmpty
-          ? const AdminEmptyState(
-              icon: Icons.family_restroom_outlined,
-              message: 'No parents found',
-            )
-          : AdminListCard(
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) =>
-                    Divider(height: 1, color: Theme.of(context).colorScheme.outlineVariant),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
-            ),
-    );
-  }
-
-  Widget _buildRow(app_parent.Parent p) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(
-            backgroundColor: Colors.orange.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              (p.name?.isNotEmpty ?? false) ? p.name![0].toUpperCase() : '?',
-              style: const TextStyle(
-                color: Colors.orange,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  p.name ?? '(no name)',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
+          ? (_parents.isEmpty
+              ? ZEmpty(
+                  icon: Icons.contact_phone_outlined,
+                  title: 'No ${v.l(v.contacts)} yet',
+                  action: OutlinedButton.icon(
+                    onPressed: _isSyncing ? null : _syncFromStudents,
+                    icon: const Icon(Icons.sync_rounded, size: 18),
+                    label: Text('Sync from ${v.l(v.members)}'),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    p.phone,
-                    if (p.relationship != null) p.relationship!,
-                    if (p.email != null) p.email!,
-                    '${p.studentIds.length} children',
-                  ].join(' · '),
-                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12),
-                ),
+                )
+              : ZEmpty(
+                  icon: Icons.search_off_rounded,
+                  title: 'No matches',
+                  action: OutlinedButton(
+                    onPressed: () => setState(() {
+                      _searchQuery = '';
+                      _schoolFilter = 'all';
+                    }),
+                    child: const Text('Clear filters'),
+                  ),
+                ))
+          : ZListCard(
+              children: [
+                for (final p in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(p.id ?? p.phone),
+                    child: _buildRow(p),
+                  ),
               ],
             ),
-          ),
-          if (!p.isActive)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Text(
-                'INACTIVE',
-                style: TextStyle(
-                  color: Colors.red,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          IconButton(
-            icon: Icon(Icons.edit, size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
-            onPressed: () => _showFormDialog(parent: p),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _confirmDelete(p),
-          ),
-        ],
-      ),
     );
   }
 
-  void _showFormDialog({app_parent.Parent? parent}) {
+  static bool _needsReview(app_parent.Parent p) {
+    final name = (p.name ?? '').trim().toLowerCase();
+    return p.phone.trim().isEmpty || name.isEmpty || name == 'name';
+  }
+
+  /// avatar · name / `relation · N members · PHONE` · status tag · ⋮
+  Widget _buildRow(app_parent.Parent p) {
+    final v = T.v;
+    final name = (p.name ?? '').trim();
+    final relation = (p.relationship ?? '').trim();
+    final kids = p.studentIds.length;
+    final schoolName = widget.schools
+        .where((s) => s.id == p.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
+    final Widget? status = !p.isActive
+        ? const ZTag('Inactive', tone: ZTone.warn)
+        : _needsReview(p)
+            ? const ZTag('Needs review', tone: ZTone.warn)
+            : null;
+
+    return AdminPersonRow(
+      onTap: () => _showFormDialog(parent: p),
+      leading: ZAvatar(name.isEmpty ? '?' : name, size: 32),
+      name: name.isEmpty ? 'No name' : name,
+      meta: [
+        if (relation.isNotEmpty)
+          relation[0].toUpperCase() + relation.substring(1),
+        '$kids ${v.l(kids == 1 ? v.member : v.members)}',
+        if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
+        if (p.phone.isEmpty) 'No phone',
+      ],
+      code: p.phone,
+      trailing: status,
+      menu: [
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(p),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showFormDialog({app_parent.Parent? parent}) async {
+    final saved = await showParentFormDialog(
+      context,
+      parent: parent,
+      schools: widget.schools,
+    );
+    if (!saved || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _confirmDelete(app_parent.Parent p) async {
+    final deleted = await confirmDeleteParent(context, p);
+    if (!deleted || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+}
+
+/// Add / edit form for a `parents/` record (shown as [Vocab.contact]).
+/// Shared by the contacts screen and the People page. Resolves to true once
+/// the record was saved.
+Future<bool> showParentFormDialog(
+  BuildContext context, {
+  app_parent.Parent? parent,
+  required List<School> schools,
+}) async {
+    final v = T.v;
     final nameController = TextEditingController(text: parent?.name ?? '');
     final phoneController = TextEditingController(text: parent?.phone ?? '');
     final emailController = TextEditingController(text: parent?.email ?? '');
     String relationship = parent?.relationship ?? 'father';
     String? schoolId = parent?.schoolId;
-    if (schoolId == null && widget.schools.length == 1) {
-      schoolId = widget.schools.first.id;
+    if (schoolId == null && schools.length == 1) {
+      schoolId = schools.first.id;
     }
     bool isActive = parent?.isActive ?? true;
     bool isSaving = false;
     final isEdit = parent != null;
 
-    showDialog(
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (dialogCtx) => StatefulBuilder(
         builder: (dialogCtx, setStateDialog) => AlertDialog(
           backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
           title: Text(
-            isEdit ? 'Edit Parent' : 'Add Parent',
+            isEdit ? 'Edit ${v.l(v.contact)}' : 'Add ${v.l(v.contact)}',
             style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
           ),
           content: SizedBox(
@@ -242,7 +266,7 @@ class _ParentsScreenState extends State<ParentsScreen> {
                   TextField(
                     controller: nameController,
                     style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                    decoration: adminInputDecoration('Full Name'),
+                    decoration: adminInputDecoration('Name'),
                   ),
                   const SizedBox(height: 16),
                   TextField(
@@ -272,16 +296,16 @@ class _ParentsScreenState extends State<ParentsScreen> {
                     onChanged: (v) => setStateDialog(() => relationship = v ?? 'father'),
                   ),
                   const SizedBox(height: 16),
-                  if (widget.schools.length > 1) ...[
+                  if (schools.length > 1) ...[
                     DropdownButtonFormField<String?>(
                       value: schoolId,
-                      decoration: adminInputDecoration('School'),
+                      decoration: adminInputDecoration(v.org),
                       dropdownColor: Theme.of(dialogCtx).colorScheme.surface,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
                       items: [
                         const DropdownMenuItem<String?>(
                             value: null, child: Text('Unassigned')),
-                        ...widget.schools.map((s) =>
+                        ...schools.map((s) =>
                             DropdownMenuItem<String?>(value: s.id, child: Text(s.name))),
                       ],
                       onChanged: (v) => setStateDialog(() => schoolId = v),
@@ -291,7 +315,6 @@ class _ParentsScreenState extends State<ParentsScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     value: isActive,
-                    activeColor: Theme.of(context).colorScheme.primary,
                     title: Text('Active', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
                     onChanged: (v) => setStateDialog(() => isActive = v),
                   ),
@@ -310,7 +333,7 @@ class _ParentsScreenState extends State<ParentsScreen> {
                   : () async {
                       if (phoneController.text.trim().isEmpty) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Phone is required')),
+                          const SnackBar(content: Text('Phone required')),
                         );
                         return;
                       }
@@ -337,74 +360,78 @@ class _ParentsScreenState extends State<ParentsScreen> {
                         } else {
                           await FirebaseService.addParent(updated);
                         }
-                        if (!mounted) return;
-                        Navigator.pop(dialogCtx);
+                        if (!dialogCtx.mounted) return;
+                        Navigator.pop(dialogCtx, true);
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text(isEdit ? 'Parent updated' : 'Parent added'),
+                            content: Text(isEdit ? '${v.contact} updated' : '${v.contact} added'),
                           ),
                         );
-                        await _load();
-                        widget.onDataChanged?.call();
                       } catch (e) {
-                        setStateDialog(() => isSaving = false);
+                        if (dialogCtx.mounted) {
+                          setStateDialog(() => isSaving = false);
+                        }
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text('Error: $e')),
                         );
                       }
                     },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.primary,
-                foregroundColor: Colors.white,
-              ),
-              child: Text(isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add')),
+              child: Text(isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Add')),
             ),
           ],
         ),
       ),
     );
-  }
+    return saved == true;
+}
 
-  void _confirmDelete(app_parent.Parent p) {
-    showDialog(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
-        title: Text('Delete Parent', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
-        content: Text(
-          'Delete parent record for ${p.name ?? p.phone}?',
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx),
-            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await FirebaseService.deleteParent(p.id!);
-                if (!mounted) return;
-                Navigator.pop(dialogCtx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Parent deleted')),
-                );
-                await _load();
-                widget.onDataChanged?.call();
-              } catch (e) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Error: $e')),
-                );
-              }
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('Delete'),
-          ),
-        ],
+/// Confirm + delete a `parents/` record. Resolves to true once deleted.
+Future<bool> confirmDeleteParent(
+  BuildContext context,
+  app_parent.Parent p,
+) async {
+  final v = T.v;
+  final deleted = await showDialog<bool>(
+    context: context,
+    builder: (dialogCtx) => AlertDialog(
+      backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
+      title: Text('Delete ${p.name ?? p.phone}?', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
+      content: Text(
+        "This can't be undone.",
+        style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
       ),
-    );
-  }
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogCtx),
+          child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+        ),
+        ElevatedButton(
+          onPressed: () async {
+            try {
+              await FirebaseService.deleteParent(p.id!);
+              if (!dialogCtx.mounted) return;
+              Navigator.pop(dialogCtx, true);
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('${v.contact} deleted')),
+              );
+            } catch (e) {
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Error: $e')),
+              );
+            }
+          },
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Theme.of(context).colorScheme.error,
+            foregroundColor: Theme.of(context).colorScheme.onError,
+          ),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+  return deleted == true;
 }

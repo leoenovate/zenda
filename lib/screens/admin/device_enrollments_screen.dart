@@ -1,12 +1,18 @@
 import 'package:flutter/material.dart';
+import '../../widgets/z_loading.dart';
 
 import '../../models/device.dart';
 import '../../models/device_enrollment.dart';
 import '../../models/school.dart';
 import '../../models/teacher.dart';
+import '../../models/user.dart' as app_user;
 import '../../models/worker.dart';
 import '../../services/firebase_service.dart';
 import '../../services/zenda_device_api_service.dart';
+import '../../theme/app_colors.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/enrollment_participant.dart';
 
 /// Screen for managing fingerprint slots on a single device.
@@ -24,6 +30,10 @@ class DeviceEnrollmentsScreen extends StatefulWidget {
   final School? school;
   final List<Teacher> teachers;
   final List<Worker> workers;
+
+  /// Admin / staff accounts (users collection). Merged with teachers and
+  /// workers into one enrollable people list.
+  final List<app_user.AppUser> users;
   final bool embedded;
 
   const DeviceEnrollmentsScreen({
@@ -32,8 +42,50 @@ class DeviceEnrollmentsScreen extends StatefulWidget {
     required this.school,
     this.teachers = const [],
     this.workers = const [],
+    this.users = const [],
     this.embedded = false,
   });
+
+  /// Opens the enroll dialog for [device] directly (no enrollments screen in
+  /// between). Used by the Enroll button on device cards: 2 taps total.
+  /// Returns the new enrollment, or null if cancelled.
+  static Future<DeviceEnrollment?> showEnrollDialog(
+    BuildContext context, {
+    required Device device,
+    School? school,
+    List<Teacher> teachers = const [],
+    List<Worker> workers = const [],
+    List<app_user.AppUser> users = const [],
+  }) async {
+    List<DeviceEnrollment> existing = const [];
+    try {
+      // Exact list from the server: it decides which slot is free.
+      existing = await FirebaseService.getDeviceEnrollments(
+        deviceId: device.deviceId,
+        fresh: true,
+      );
+    } catch (_) {}
+    if (!context.mounted) return null;
+    final name = (device.deviceName ?? '').trim();
+    return showDialog<DeviceEnrollment>(
+      context: context,
+      barrierDismissible: false,
+      builder:
+          (_) => _EnrollDialog(
+            deviceId: device.deviceId,
+            deviceLabel: name.isEmpty ? device.deviceId : name,
+            schoolId: device.schoolId ?? school?.id ?? '',
+            usedSlots: existing.map((e) => e.slotId).toSet(),
+            maxSlot: _DeviceEnrollmentsScreenState._maxSlot,
+            people: EnrollmentParticipant.everyone(
+              teachers: teachers,
+              workers: workers,
+              users: users,
+            ),
+            enrolledCardIds: existing.map((e) => e.cardId).whereType<String>().toSet(),
+          ),
+    );
+  }
 
   @override
   State<DeviceEnrollmentsScreen> createState() =>
@@ -90,7 +142,7 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
     try {
       await _load();
       if (!mounted) return;
-      _showSnackBar('Enrollments updated');
+      _showSnackBar('Updated');
     } catch (e) {
       if (!mounted) return;
       _showSnackBar('Refresh failed: $e', isError: true);
@@ -105,22 +157,11 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder:
-          (ctx) => AlertDialog(
-            title: const Text('Delete enrollment?'),
-            content: Text(
-              'Remove ${enrollment.name} from '
-              '$_deviceLabel? This sends a delete command to the device.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton.tonal(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Delete'),
-              ),
-            ],
+          (ctx) => _ConfirmDangerDialog(
+            icon: Icons.delete_outline,
+            title: 'Remove ${enrollment.name}?',
+            message: 'Frees slot #${enrollment.slotId}.',
+            confirmLabel: 'Remove',
           ),
     );
     if (confirmed != true || !mounted) return;
@@ -141,7 +182,7 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
         slotId: enrollment.slotId,
       );
       if (!mounted) return;
-      _showSnackBar('Enrollment removed');
+      _showSnackBar('${enrollment.name} removed');
       await _load();
     } catch (e) {
       if (!mounted) return;
@@ -153,26 +194,11 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder:
-          (ctx) => AlertDialog(
-            title: const Text('Clear all enrollments?'),
-            content: Text(
-              'This removes every fingerprint slot from $_deviceLabel and cannot '
-              'be undone.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.error,
-                  foregroundColor: Theme.of(context).colorScheme.onError,
-                ),
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Clear all'),
-              ),
-            ],
+          (ctx) => _ConfirmDangerDialog(
+            icon: Icons.delete_sweep_outlined,
+            title: 'Clear $_deviceLabel?',
+            message: "This can't be undone.",
+            confirmLabel: 'Clear all',
           ),
     );
     if (confirmed != true || !mounted) return;
@@ -185,7 +211,7 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
       } catch (_) {}
       await FirebaseService.clearDeviceEnrollments(widget.device.deviceId);
       if (!mounted) return;
-      _showSnackBar('All enrollments cleared');
+      _showSnackBar('All cleared');
       await _load();
     } catch (e) {
       if (!mounted) return;
@@ -194,9 +220,19 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
   }
 
   Future<void> _openEnrollDialog() async {
-    final usedSlots = _enrollments.map((e) => e.slotId).toSet();
     final schoolId = _schoolId;
     setState(() => _isEnrolling = true);
+    // The list on screen may come from the cache; pick the slot from the
+    // server's exact list so nobody else's fingerprint is overwritten.
+    var current = _enrollments;
+    try {
+      current = await FirebaseService.getDeviceEnrollments(
+        deviceId: widget.device.deviceId,
+        fresh: true,
+      );
+    } catch (_) {}
+    if (!mounted) return;
+    final usedSlots = current.map((e) => e.slotId).toSet();
     final result = await showDialog<DeviceEnrollment>(
       context: context,
       barrierDismissible: false,
@@ -207,8 +243,12 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
             schoolId: schoolId,
             usedSlots: usedSlots,
             maxSlot: _maxSlot,
-            teachers: widget.teachers,
-            workers: widget.workers,
+            people: EnrollmentParticipant.everyone(
+              teachers: widget.teachers,
+              workers: widget.workers,
+              users: widget.users,
+            ),
+            enrolledCardIds: _enrollments.map((e) => e.cardId).whereType<String>().toSet(),
           ),
     );
     if (!mounted) return;
@@ -227,29 +267,38 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
   }
 
   void _showSnackBar(String message, {bool isError = false}) {
-    final colorScheme = Theme.of(context).colorScheme;
+    // Failure = solid orange (red is for destructive actions only).
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: isError ? colorScheme.error : null,
+        backgroundColor: isError ? AppColors.orangeAction : null,
       ),
     );
   }
 
   Widget _buildContent(ColorScheme colorScheme) {
+    final compact = zIsCompact(context);
     return RefreshIndicator(
       onRefresh: _isEnrolling ? () async {} : _load,
       child: ListView(
-        padding: EdgeInsets.fromLTRB(16, 16, 16, widget.embedded ? 96 : 96),
+        padding: EdgeInsets.fromLTRB(
+          compact ? 14 : 20,
+          compact ? 14 : 20,
+          compact ? 14 : 20,
+          88,
+        ),
         children: [
+          ZPageHeader(
+            title: 'Fingerprints',
+            actions: _buildHeaderActions(colorScheme),
+          ),
+          const SizedBox(height: 12),
           _buildHeaderCard(colorScheme),
-          const SizedBox(height: 16),
-          _buildActionsRow(),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
           if (_isLoading)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 48),
-              child: Center(child: CircularProgressIndicator()),
+              padding: EdgeInsets.symmetric(vertical: 32),
+              child: ZLoading(),
             )
           else if (_error != null)
             _buildErrorCard(colorScheme)
@@ -266,7 +315,7 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
     return FloatingActionButton.extended(
       onPressed: _isLoading || _isEnrolling ? null : _openEnrollDialog,
       icon: const Icon(Icons.person_add_alt_1),
-      label: const Text('Enroll user'),
+      label: const Text('Enroll'),
     );
   }
 
@@ -286,7 +335,11 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(_deviceLabel),
+        title: Text(
+          _deviceLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
           PopupMenuButton<String>(
             tooltip: 'More actions',
@@ -299,7 +352,7 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
                     value: 'clear',
                     child: ListTile(
                       leading: Icon(Icons.delete_sweep_outlined),
-                      title: Text('Clear all enrollments'),
+                      title: Text('Clear all'),
                       contentPadding: EdgeInsets.zero,
                       dense: true,
                     ),
@@ -313,306 +366,258 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
     );
   }
 
-  Widget _buildHeaderCard(ColorScheme colorScheme) {
-    final school = widget.school?.name ?? 'your school';
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colorScheme.outlineVariant),
+  List<Widget> _buildHeaderActions(ColorScheme colorScheme) {
+    return [
+      OutlinedButton.icon(
+        onPressed: _isRefreshing || _isEnrolling ? null : _refresh,
+        icon:
+            _isRefreshing
+                ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+                : const Icon(Icons.sync, size: 18),
+        label: const Text('Refresh'),
       ),
-      child: Row(
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: colorScheme.primaryContainer,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(
-              Icons.fingerprint,
-              color: colorScheme.onPrimaryContainer,
-            ),
+      if (widget.embedded)
+        OutlinedButton.icon(
+          onPressed: _isEnrolling ? null : _confirmAndClear,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: colorScheme.error,
+            side: BorderSide(color: colorScheme.error, width: 1.2),
           ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  _deviceLabel,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+          icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+          label: const Text('Clear all'),
+        ),
+    ];
+  }
+
+  Widget _buildHeaderCard(ColorScheme colorScheme) {
+    final school = widget.school?.name ?? 'your ${T.v.l(T.v.org)}';
+    final used = _enrollments.length;
+    final free = (_maxSlot - used).clamp(0, _maxSlot);
+    final next = DeviceEnrollmentFlow.firstFreeSlot(
+      _enrollments.map((e) => e.slotId).toSet(),
+      maxSlot: _maxSlot,
+    );
+    final ratio = _maxSlot == 0 ? 0.0 : used / _maxSlot;
+    final full = free == 0;
+
+    return ZCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const ZIconBox(Icons.fingerprint, size: 40),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _deviceLabel,
+                      style: TextStyle(
+                        color: colorScheme.onSurface,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 3),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: widget.device.deviceId,
+                            style: AppTheme.mono(
+                              fontSize: 12.5,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          TextSpan(
+                            text: ' · $school',
+                            style: TextStyle(
+                              color: colorScheme.onSurfaceVariant,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '${widget.device.deviceId} · $school',
+              ),
+              const SizedBox(width: 10),
+              ZTag(
+                full ? 'Full' : 'Ready',
+                tone: full ? ZTone.bad : ZTone.good,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: '$used',
+                  style: AppTheme.mono(
+                    fontSize: 22,
+                    color: colorScheme.onSurface,
+                  ).copyWith(fontWeight: FontWeight.w600),
+                ),
+                TextSpan(
+                  text: ' / $_maxSlot used',
                   style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: zMeta(context),
                   ),
                 ),
               ],
             ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: colorScheme.secondaryContainer,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Text(
-              '${_enrollments.length}/$_maxSlot slots',
-              style: TextStyle(
-                color: colorScheme.onSecondaryContainer,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
+          const SizedBox(height: 10),
+          ZProgress(ratio, ink: true),
+          const SizedBox(height: 8),
+          Text(
+            next == null
+                ? 'No free slots'
+                : '$free free · next #$next',
+            style: AppTheme.mono(fontSize: 12, color: zMeta(context)),
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildActionsRow() {
-    return Row(
-      children: [
-        Expanded(
-          child: OutlinedButton.icon(
-            onPressed: _isRefreshing || _isEnrolling ? null : _refresh,
-            icon:
-                _isRefreshing
-                    ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                    : const Icon(Icons.sync),
-            label: const Text('Refresh'),
-          ),
-        ),
-        if (widget.embedded) ...[
-          const SizedBox(width: 8),
-          IconButton(
-            tooltip: 'Clear all enrollments',
-            onPressed: _isEnrolling ? null : _confirmAndClear,
-            icon: const Icon(Icons.delete_sweep_outlined),
-          ),
-        ],
-      ],
     );
   }
 
   Widget _buildErrorCard(ColorScheme colorScheme) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: colorScheme.errorContainer,
-        borderRadius: BorderRadius.circular(12),
-      ),
+    final t = ZToneColors.of(context, ZTone.bad);
+    return ZCard(
+      color: t.bg,
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
       child: Row(
         children: [
-          Icon(Icons.error_outline, color: colorScheme.onErrorContainer),
+          Icon(Icons.error_outline, color: t.fg),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
               _error ?? 'Unknown error',
-              style: TextStyle(color: colorScheme.onErrorContainer),
+              maxLines: 4,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: t.fg, fontSize: 13.5),
             ),
           ),
-          TextButton(onPressed: _load, child: const Text('Retry')),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: _load,
+            style: TextButton.styleFrom(foregroundColor: t.fg),
+            child: const Text('Retry'),
+          ),
         ],
       ),
     );
   }
 
   Widget _buildEmptyState(ColorScheme colorScheme) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 16),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colorScheme.outlineVariant),
-      ),
-      child: Column(
-        children: [
-          Icon(
-            Icons.fingerprint_outlined,
-            size: 48,
-            color: colorScheme.outline,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            'No enrollments on this device yet',
-            style: TextStyle(
-              color: colorScheme.onSurface,
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Tap "Enroll user" to add a teacher or worker to this device.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: colorScheme.onSurfaceVariant, fontSize: 13),
-          ),
-        ],
+    return ZEmpty(
+      icon: Icons.fingerprint_outlined,
+      title: 'No fingerprints yet',
+      action: ElevatedButton.icon(
+        onPressed: _isEnrolling ? null : _openEnrollDialog,
+        icon: const Icon(Icons.person_add_alt_1, size: 18),
+        label: const Text('Enroll'),
       ),
     );
   }
 
   Widget _buildUsersList(ColorScheme colorScheme) {
-    return Container(
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colorScheme.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.people_alt_outlined,
-                  color: colorScheme.primary,
-                  size: 20,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Enrolled users on this device',
-                    style: TextStyle(
-                      color: colorScheme.onSurface,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                Text(
-                  '${_enrollments.length} user${_enrollments.length == 1 ? '' : 's'}',
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Divider(height: 1, color: colorScheme.outlineVariant),
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: _enrollments.length,
-            separatorBuilder:
-                (_, __) =>
-                    Divider(height: 1, color: colorScheme.outlineVariant),
-            itemBuilder:
-                (_, i) => _buildUserRow(_enrollments[i], colorScheme),
-          ),
-        ],
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ZSectionTitle(
+          'Enrolled ${T.v.l(T.v.people)}',
+          count: _enrollments.length,
+        ),
+        ZListCard(
+          children: [
+            for (final e in _enrollments) _buildUserRow(e, colorScheme),
+          ],
+        ),
+      ],
     );
   }
 
   Widget _buildUserRow(DeviceEnrollment enrollment, ColorScheme colorScheme) {
-    final deviceName = (widget.device.deviceName ?? '').trim();
-    final deviceLine =
-        deviceName.isEmpty
-            ? widget.device.deviceId
-            : '${widget.device.deviceId} · $deviceName';
+    final name = enrollment.name.isEmpty ? 'Unknown' : enrollment.name;
+    final phone = (enrollment.phone ?? '').trim();
+    final meta = [
+      if (enrollment.cardId.isNotEmpty) enrollment.cardId,
+      if (phone.isNotEmpty) phone,
+    ].join(' · ');
 
     return Padding(
       key: ValueKey('enrolled-${enrollment.slotId}'),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              color: colorScheme.primaryContainer,
-              borderRadius: BorderRadius.circular(10),
-            ),
+            width: 50,
+            height: 38,
             alignment: Alignment.center,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.fingerprint,
-                  color: colorScheme.onPrimaryContainer,
-                  size: 16,
-                ),
-                Text(
-                  '#${enrollment.slotId}',
-                  style: TextStyle(
-                    color: colorScheme.onPrimaryContainer,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-              ],
+            decoration: BoxDecoration(
+              color: colorScheme.surfaceContainer,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              '#${enrollment.slotId.toString().padLeft(3, '0')}',
+              style: AppTheme.mono(fontSize: 13, color: colorScheme.onSurface)
+                  .copyWith(fontWeight: FontWeight.w700),
             ),
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  enrollment.name.isEmpty ? 'Unknown' : enrollment.name,
+                  name,
                   style: TextStyle(
                     color: colorScheme.onSurface,
-                    fontSize: 14,
+                    fontSize: 15,
                     fontWeight: FontWeight.w600,
+                    letterSpacing: -0.15,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                const SizedBox(height: 6),
-                _EnrollmentField(
-                  label: 'Slot',
-                  value: enrollment.slotId.toString(),
-                ),
-                _EnrollmentField(
-                  label: 'Card ID',
-                  value: enrollment.cardId.isEmpty ? '—' : enrollment.cardId,
-                  monospace: true,
-                ),
-                _EnrollmentField(
-                  label: 'Phone',
-                  value:
-                      (enrollment.phone ?? '').isEmpty
-                          ? '—'
-                          : enrollment.phone!,
-                ),
-                _EnrollmentField(
-                  label: 'Device',
-                  value: deviceLine,
-                  monospace: true,
-                ),
+                if (meta.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  SelectableText(
+                    meta,
+                    maxLines: 1,
+                    style: AppTheme.mono(
+                      fontSize: 12.5,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
-          IconButton(
+          const SizedBox(width: 4),
+          ZRowAction(
+            icon: Icons.delete_outline,
             tooltip: 'Delete enrollment',
-            icon: Icon(Icons.delete_outline, color: colorScheme.error),
+            danger: true,
             onPressed: () => _confirmAndDelete(enrollment),
           ),
         ],
@@ -621,64 +626,82 @@ class _DeviceEnrollmentsScreenState extends State<DeviceEnrollmentsScreen> {
   }
 }
 
-/// One labelled key/value line inside an enrolled-user row. Keeps the
-/// label column at a fixed width so multiple lines align vertically.
-class _EnrollmentField extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool monospace;
+/// Confirmation dialog for destructive slot actions. Pops `true` on
+/// confirm and `false` on Cancel.
+class _ConfirmDangerDialog extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String message;
+  final String confirmLabel;
 
-  const _EnrollmentField({
-    required this.label,
-    required this.value,
-    this.monospace = false,
+  const _ConfirmDangerDialog({
+    required this.icon,
+    required this.title,
+    required this.message,
+    required this.confirmLabel,
   });
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 64,
-            child: Text(
-              label,
-              style: TextStyle(
-                color: colorScheme.onSurfaceVariant,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.3,
-              ),
-            ),
-          ),
-          Expanded(
-            child: SelectableText(
-              value,
-              style: TextStyle(
-                color: colorScheme.onSurface,
-                fontSize: 12,
-                fontFamily: monospace ? 'monospace' : null,
-              ),
-              maxLines: 1,
-            ),
-          ),
-        ],
+    return AlertDialog(
+      icon: ZIconBox(icon, size: 48),
+      title: Text(
+        title,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 19,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.2,
+          color: colorScheme.onSurface,
+        ),
       ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Text(
+          message,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.45,
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+      actionsAlignment: MainAxisAlignment.end,
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: colorScheme.error,
+            foregroundColor: colorScheme.onError,
+          ),
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(confirmLabel),
+        ),
+      ],
     );
   }
 }
 
+/// Device-first enroll dialog.
+///
+/// One searchable list of everyone in the organisation (no Teachers /
+/// Workers tabs). Tapping a person starts the enrollment immediately, so
+/// enrolling from the Devices page is two taps: "Enroll" → person.
+/// Cancel stays available during the scan (it just closes the dialog and
+/// stops polling).
 class _EnrollDialog extends StatefulWidget {
   final String deviceId;
   final String deviceLabel;
   final String schoolId;
   final Set<int> usedSlots;
   final int maxSlot;
-  final List<Teacher> teachers;
-  final List<Worker> workers;
+  final List<EnrollmentParticipant> people;
+  final Set<String> enrolledCardIds;
 
   const _EnrollDialog({
     required this.deviceId,
@@ -686,8 +709,8 @@ class _EnrollDialog extends StatefulWidget {
     required this.schoolId,
     required this.usedSlots,
     required this.maxSlot,
-    required this.teachers,
-    required this.workers,
+    required this.people,
+    required this.enrolledCardIds,
   });
 
   @override
@@ -695,17 +718,17 @@ class _EnrollDialog extends StatefulWidget {
 }
 
 class _EnrollDialogState extends State<_EnrollDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _participantSearchController = TextEditingController();
+  final _searchController = TextEditingController();
 
-  EnrollmentParticipant? _selectedParticipant;
-  String _participantSearch = '';
+  EnrollmentParticipant? _active;
+  String _search = '';
   bool _isSubmitting = false;
   String? _statusMessage;
+  bool _statusIsError = false;
 
   @override
   void dispose() {
-    _participantSearchController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -714,72 +737,59 @@ class _EnrollDialogState extends State<_EnrollDialog> {
     maxSlot: widget.maxSlot,
   );
 
-  void _applyParticipant(EnrollmentParticipant participant) {
+  bool _isEnrolled(EnrollmentParticipant p) =>
+      p.cardId.isNotEmpty && widget.enrolledCardIds.contains(p.cardId);
+
+  /// Not-yet-enrolled people first, then already enrolled; search filters
+  /// by name, kind, id or phone.
+  List<EnrollmentParticipant> get _visiblePeople {
+    final q = _search.trim().toLowerCase();
+    final list = widget.people.where((p) {
+      if (q.isEmpty) return true;
+      return p.name.toLowerCase().contains(q) ||
+          p.kindLabel.toLowerCase().contains(q) ||
+          p.cardId.toLowerCase().contains(q) ||
+          p.phone.toLowerCase().contains(q) ||
+          p.subtitle.toLowerCase().contains(q);
+    }).toList();
+    list.sort((a, b) {
+      final ea = _isEnrolled(a) ? 1 : 0;
+      final eb = _isEnrolled(b) ? 1 : 0;
+      if (ea != eb) return ea - eb;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
+
+  void _fail(String message) {
     setState(() {
-      _selectedParticipant = participant;
+      _isSubmitting = false;
+      _statusIsError = true;
+      _statusMessage = message;
     });
   }
 
-  List<EnrollmentParticipant> get _teacherParticipants {
-    return widget.teachers
-        .where((t) => t.isActive)
-        .map(EnrollmentParticipant.fromTeacher)
-        .toList(growable: false);
-  }
-
-  List<EnrollmentParticipant> get _workerParticipants {
-    return widget.workers
-        .where((w) => w.isActive)
-        .map(EnrollmentParticipant.fromWorker)
-        .toList(growable: false);
-  }
-
-  List<EnrollmentParticipant> _filterParticipants(
-    List<EnrollmentParticipant> participants,
-  ) {
-    final q = _participantSearch.trim().toLowerCase();
-    if (q.isEmpty) return participants;
-    return participants
-        .where((p) {
-          return p.name.toLowerCase().contains(q) ||
-              p.cardId.toLowerCase().contains(q) ||
-              p.subtitle.toLowerCase().contains(q);
-        })
-        .toList(growable: false);
-  }
-
-  Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    final participant = _selectedParticipant;
+  Future<void> _start(EnrollmentParticipant participant) async {
+    if (_isSubmitting) return;
     final slot = _firstFreeSlot();
-    if (participant == null) {
-      setState(() => _statusMessage = 'Choose a teacher or worker first.');
-      return;
-    }
+    setState(() => _active = participant);
     if (slot == null) {
-      setState(() => _statusMessage = 'This device has no free slots left.');
+      _fail('No free slots.');
       return;
     }
     if (participant.cardId.isEmpty) {
-      setState(
-        () =>
-            _statusMessage =
-                'This person is missing an internal card identifier.',
-      );
+      _fail('${participant.name} has no ID.');
       return;
     }
     if (widget.schoolId.isEmpty) {
-      setState(
-        () =>
-            _statusMessage =
-                'This device is not linked to a school. Open the device record and assign it before enrolling users.',
-      );
+      _fail('Device has no ${T.v.l(T.v.org)}.');
       return;
     }
 
     setState(() {
       _isSubmitting = true;
-      _statusMessage = null;
+      _statusIsError = false;
+      _statusMessage = 'Enrolling ${participant.name} · slot #$slot…';
     });
 
     try {
@@ -795,200 +805,276 @@ class _EnrollDialogState extends State<_EnrollDialog> {
       );
       if (!mounted) return;
       if (enrollment == null) {
-        setState(() {
-          _isSubmitting = false;
-          _statusMessage =
-              'Enrollment was not confirmed yet. If the device is still asking for '
-              'the second scan, finish it and try Refresh after the dialog closes.';
-        });
+        _fail('Not confirmed. Finish the scan, then refresh.');
         return;
       }
       Navigator.pop(context, enrollment);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _isSubmitting = false;
-        _statusMessage = 'Failed: $e';
-      });
+      _fail('Failed: $e');
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final slot = _firstFreeSlot();
+    final people = _visiblePeople;
+    final notEnrolled = widget.people.where((p) => !_isEnrolled(p)).length;
 
     return AlertDialog(
-      title: Text('Enroll user on ${widget.deviceLabel}'),
-      content: SizedBox(
-        width: 500,
-        child: Form(
-          key: _formKey,
-          child: SingleChildScrollView(
+      titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+      contentPadding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
+      title: Row(
+        children: [
+          const ZIconBox(Icons.fingerprint, size: 36),
+          const SizedBox(width: 12),
+          Expanded(
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _buildParticipantPicker(colorScheme),
-                const SizedBox(height: 12),
-                _buildAutomaticDetailsNote(colorScheme),
-                if (_statusMessage != null) ...[
-                  const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      children: [
-                        if (_isSubmitting)
-                          const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        else
-                          Icon(
-                            Icons.info_outline,
-                            color: colorScheme.onSurface,
-                            size: 18,
-                          ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            _statusMessage!,
-                            style: TextStyle(
-                              color: colorScheme.onSurface,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                Text(
+                  'Enroll',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    color: colorScheme.onSurface,
                   ),
-                ],
+                ),
+                Text(
+                  widget.deviceLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, color: colorScheme.onSurfaceVariant),
+                ),
               ],
             ),
           ),
+          if (slot != null) ...[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainer,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                'Slot #$slot',
+                style: AppTheme.mono(fontSize: 11.5, color: colorScheme.onSurface)
+                    .copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _searchController,
+                enabled: !_isSubmitting,
+                autofocus: !zIsCompact(context),
+                decoration: InputDecoration(
+                  hintText: 'Search',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  isDense: true,
+                ),
+                onChanged: (v) => setState(() => _search = v),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Text(
+                    '$notEnrolled not enrolled · ${widget.people.length - notEnrolled} enrolled',
+                    style: AppTheme.mono(fontSize: 12, color: zMeta(context)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Container(
+                height: 300,
+                decoration: BoxDecoration(
+                  color: colorScheme.surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: colorScheme.outlineVariant),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child:
+                    people.isEmpty
+                        ? Center(
+                          child: Text(
+                            widget.people.isEmpty
+                                ? 'No ${T.v.l(T.v.people)} yet'
+                                : 'No matches',
+                            style: TextStyle(color: colorScheme.onSurfaceVariant),
+                          ),
+                        )
+                        : ListView.separated(
+                          padding: EdgeInsets.zero,
+                          itemCount: people.length,
+                          separatorBuilder:
+                              (_, __) => Divider(height: 1, color: colorScheme.outlineVariant),
+                          itemBuilder: (_, i) => _buildPersonRow(people[i], colorScheme),
+                        ),
+              ),
+              if (slot == null) ...[
+                const SizedBox(height: 10),
+                _buildNote(
+                  'No free slots.',
+                  ZTone.bad,
+                  Icons.error_outline,
+                ),
+              ],
+              if (_statusMessage != null) ...[
+                const SizedBox(height: 10),
+                _buildNote(
+                  _statusMessage!,
+                  _statusIsError ? ZTone.bad : ZTone.info,
+                  _statusIsError ? Icons.error_outline : Icons.info_outline,
+                  busy: _isSubmitting,
+                ),
+              ],
+            ],
+          ),
         ),
       ),
+      actionsAlignment: MainAxisAlignment.end,
+      actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
       actions: [
         TextButton(
-          onPressed: _isSubmitting ? null : () => Navigator.pop(context, null),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _isSubmitting ? null : _submit,
-          child: const Text('Send enroll'),
+          // Always available: closing stops polling (isMounted → false).
+          onPressed: () => Navigator.pop(context, null),
+          child: Text(_isSubmitting ? 'Cancel scan' : 'Close'),
         ),
       ],
     );
   }
 
-  Widget _buildParticipantPicker(ColorScheme colorScheme) {
-    return DefaultTabController(
-      length: 2,
-      child: Container(
-        decoration: BoxDecoration(
-          color: colorScheme.surfaceContainer,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: colorScheme.outlineVariant),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TabBar(
-              labelColor: colorScheme.primary,
-              unselectedLabelColor: colorScheme.onSurfaceVariant,
-              tabs: const [Tab(text: 'Teachers'), Tab(text: 'Workers')],
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-              child: TextField(
-                controller: _participantSearchController,
-                enabled: !_isSubmitting,
-                decoration: const InputDecoration(
-                  hintText: 'Search by name, role, subject, or phone...',
-                  prefixIcon: Icon(Icons.search),
-                  isDense: true,
+  Widget _buildPersonRow(EnrollmentParticipant p, ColorScheme colorScheme) {
+    final enrolled = _isEnrolled(p);
+    final active = _active?.key == p.key;
+    final busyHere = active && _isSubmitting;
+    return Material(
+      key: ValueKey('participant-${p.key}'),
+      color: active ? colorScheme.primaryContainer.withValues(alpha: 0.5) : Colors.transparent,
+      child: InkWell(
+        onTap: _isSubmitting ? null : () => _start(p),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+          child: Row(
+            children: [
+              ZAvatar(p.name, size: 34),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      p.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w500,
+                        fontSize: 14,
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    // One meta line: role · CODE (mono).
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(text: p.roleOrKind),
+                          if (p.cardId.isNotEmpty) ...[
+                            const TextSpan(text: ' · '),
+                            TextSpan(
+                              text: p.cardId,
+                              style: AppTheme.mono(fontSize: 11.5, color: zMeta(context)),
+                            ),
+                          ],
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: zMeta(context)),
+                    ),
+                  ],
                 ),
-                onChanged: (v) => setState(() => _participantSearch = v),
               ),
-            ),
-            if (_selectedParticipant != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: InputChip(
-                  avatar: Icon(
-                    _selectedParticipant!.icon,
-                    size: 18,
-                    color: colorScheme.onSecondaryContainer,
+              const SizedBox(width: 8),
+              if (busyHere)
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: colorScheme.primary),
+                )
+              else if (enrolled)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.check_rounded, size: 16, color: colorScheme.onSurfaceVariant),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Enrolled',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                OutlinedButton(
+                  onPressed: _isSubmitting ? null : () => _start(p),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    side: BorderSide(color: colorScheme.outlineVariant),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                   ),
-                  label: Text('Selected: ${_selectedParticipant!.name}'),
-                  onDeleted:
-                      _isSubmitting
-                          ? null
-                          : () {
-                            setState(() => _selectedParticipant = null);
-                          },
+                  child: const Text('Enroll'),
                 ),
-              ),
-            SizedBox(
-              height: 220,
-              child: TabBarView(
-                children: [
-                  _buildParticipantList(
-                    _filterParticipants(_teacherParticipants),
-                  ),
-                  _buildParticipantList(
-                    _filterParticipants(_workerParticipants),
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildAutomaticDetailsNote(ColorScheme colorScheme) {
-    final hasFreeSlot = _firstFreeSlot() != null;
-    final text =
-        hasFreeSlot
-            ? 'Enrollment details are filled automatically from the selected person.'
-            : 'This device has no free enrollment slots. Delete someone before adding another person.';
-
+  Widget _buildNote(String text, ZTone tone, IconData icon, {bool busy = false}) {
+    final t = ZToneColors.of(context, tone);
     return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color:
-            hasFreeSlot
-                ? colorScheme.secondaryContainer
-                : colorScheme.errorContainer,
-        borderRadius: BorderRadius.circular(8),
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(color: t.bg, borderRadius: BorderRadius.circular(12)),
       child: Row(
         children: [
-          Icon(
-            hasFreeSlot ? Icons.auto_awesome_outlined : Icons.error_outline,
-            size: 18,
-            color:
-                hasFreeSlot
-                    ? colorScheme.onSecondaryContainer
-                    : colorScheme.onErrorContainer,
-          ),
+          if (busy)
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: t.fg),
+            )
+          else
+            Icon(icon, size: 18, color: t.fg),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               text,
               style: TextStyle(
-                color:
-                    hasFreeSlot
-                        ? colorScheme.onSecondaryContainer
-                        : colorScheme.onErrorContainer,
-                fontSize: 12,
+                // Readable on every tone (white on solid orange for errors).
+                color: tone == ZTone.bad ? t.fg : Theme.of(context).colorScheme.onSurface,
+                fontSize: 13,
+                height: 1.35,
               ),
             ),
           ),
@@ -996,56 +1082,4 @@ class _EnrollDialogState extends State<_EnrollDialog> {
       ),
     );
   }
-
-  Widget _buildParticipantList(List<EnrollmentParticipant> participants) {
-    final colorScheme = Theme.of(context).colorScheme;
-    if (participants.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Text(
-            'No matching people found',
-            style: TextStyle(color: colorScheme.onSurfaceVariant),
-          ),
-        ),
-      );
-    }
-
-    return ListView.separated(
-      itemCount: participants.length,
-      separatorBuilder:
-          (_, __) => Divider(height: 1, color: colorScheme.outlineVariant),
-      itemBuilder: (_, i) {
-        final participant = participants[i];
-        final selected = _selectedParticipant?.key == participant.key;
-        return ListTile(
-          key: ValueKey('participant-${participant.key}'),
-          enabled: !_isSubmitting,
-          selected: selected,
-          leading: CircleAvatar(
-            backgroundColor:
-                selected
-                    ? colorScheme.primaryContainer
-                    : colorScheme.surfaceContainerHighest,
-            child: Icon(
-              participant.icon,
-              color:
-                  selected
-                      ? colorScheme.onPrimaryContainer
-                      : colorScheme.onSurfaceVariant,
-              size: 20,
-            ),
-          ),
-          title: Text(participant.name),
-          subtitle: Text(participant.subtitle),
-          trailing:
-              selected
-                  ? Icon(Icons.check_circle, color: colorScheme.primary)
-                  : const Icon(Icons.chevron_right),
-          onTap: _isSubmitting ? null : () => _applyParticipant(participant),
-        );
-      },
-    );
-  }
 }
-

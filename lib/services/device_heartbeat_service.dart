@@ -76,7 +76,7 @@ class DeviceHeartbeat {
 }
 
 class DeviceHeartbeatService {
-  static const String baseUrl = 'https://zenda.spura.app';
+  static const String baseUrl = 'https://zenda.shaka.rw';
   static const Duration freshnessWindow = Duration(seconds: 35);
   static const Duration requestTimeout = Duration(seconds: 8);
 
@@ -117,4 +117,40 @@ class DeviceHeartbeatService {
 
     return heartbeats;
   }
+
+  /// Like [fetchHeartbeats] but never throws: if the heartbeat API is down,
+  /// it falls back to the `lastSeen` stored on each device document.
+  static Future<Map<String, DeviceHeartbeat>> fetchHeartbeatsSafe(
+    List<Device> devices,
+  ) async {
+    try {
+      return await fetchHeartbeats(devices);
+    } catch (_) {
+      final fallback = <String, DeviceHeartbeat>{};
+      for (final device in devices) {
+        final heartbeat = DeviceHeartbeat.fromDevice(device);
+        if (heartbeat.hasSignal) fallback[device.deviceId] = heartbeat;
+      }
+      return fallback;
+    }
+  }
+
+  /// The ONE rule for a scanner's status everywhere in the app:
+  /// `'maintenance'` if set by an admin, otherwise `'active'` only when a
+  /// fresh heartbeat (≤ [freshnessWindow]) exists, else `'offline'`.
+  /// Never use `device.status` alone — it is a stored field that goes stale.
+  static String effectiveStatus(
+    Device device,
+    Map<String, DeviceHeartbeat> heartbeats, {
+    DateTime? now,
+  }) {
+    if (device.status == 'maintenance') return 'maintenance';
+    final heartbeat = heartbeats[device.deviceId];
+    if (heartbeat == null || !heartbeat.hasSignal) return 'offline';
+    return heartbeat.isOnlineNow(now: now) ? 'active' : 'offline';
+  }
+
+  /// Last time the scanner was heard from (heartbeat or stored lastSeen).
+  static DateTime? lastSeen(Device device, Map<String, DeviceHeartbeat> heartbeats) =>
+      (heartbeats[device.deviceId]?.lastSeen ?? device.lastSeen)?.toLocal();
 }

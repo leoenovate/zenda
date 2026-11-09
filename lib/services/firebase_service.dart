@@ -16,6 +16,7 @@ import '../models/staff_time_off.dart';
 import '../models/role.dart';
 import '../models/device_enrollment.dart';
 import 'auth_service.dart';
+import 'fast_read.dart';
 import 'role_constants.dart';
 import 'dart:async';
 
@@ -69,16 +70,21 @@ class FirebaseService {
     return q.where('schoolId', isEqualTo: schoolId);
   }
 
+  /// With a [label], reads cache-first (instant) and refreshes in the
+  /// background (see [FastRead]); without one, always asks the server — keep
+  /// that for reads that must be exact (e.g. fingerprint slot allocation).
   static Future<QuerySnapshot<Map<String, dynamic>>> _getWithAuthRetry(
-    Query<Map<String, dynamic>> query,
-  ) async {
+    Query<Map<String, dynamic>> query, {
+    String? label,
+  }) async {
+    if (label != null) return FastRead.query(query, label);
     return query.get();
   }
 
   static Future<DocumentSnapshot<Map<String, dynamic>>> _getDocWithAuthRetry(
     DocumentReference<Map<String, dynamic>> doc,
   ) async {
-    return doc.get();
+    return FastRead.doc(doc);
   }
 
   // Add a new student
@@ -112,7 +118,7 @@ class FirebaseService {
       try {
         final studentsQuery = _scopedSchool(_firestore.collection(_collection));
         if (studentsQuery == null) return [];
-        final QuerySnapshot snapshot = await studentsQuery.get();
+        final QuerySnapshot snapshot = await FastRead.query(studentsQuery, 'students');
         return snapshot.docs.map((doc) {
           final data = doc.data() as Map<String, dynamic>;
           return Student(
@@ -439,11 +445,12 @@ class FirebaseService {
     String studentNumber,
   ) async {
     try {
-      final QuerySnapshot snapshot =
-          await _firestore
-              .collection(_collection)
-              .where('registrationNumber', isEqualTo: studentNumber)
-              .get();
+      final QuerySnapshot snapshot = await FastRead.query(
+        _firestore
+            .collection(_collection)
+            .where('registrationNumber', isEqualTo: studentNumber),
+        'students',
+      );
 
       return snapshot.docs.map((doc) {
         final data = doc.data() as Map<String, dynamic>;
@@ -484,17 +491,19 @@ class FirebaseService {
           .replaceAll(' ', '');
 
       // Query for students with matching father or mother phone
-      final QuerySnapshot snapshot =
-          await _firestore
-              .collection(_collection)
-              .where('fatherPhone', isEqualTo: normalizedPhone)
-              .get();
+      final QuerySnapshot snapshot = await FastRead.query(
+        _firestore
+            .collection(_collection)
+            .where('fatherPhone', isEqualTo: normalizedPhone),
+        'students',
+      );
 
-      final QuerySnapshot motherSnapshot =
-          await _firestore
-              .collection(_collection)
-              .where('motherPhone', isEqualTo: normalizedPhone)
-              .get();
+      final QuerySnapshot motherSnapshot = await FastRead.query(
+        _firestore
+            .collection(_collection)
+            .where('motherPhone', isEqualTo: normalizedPhone),
+        'students',
+      );
 
       final Set<String> seenIds = {};
       final List<Student> students = [];
@@ -616,6 +625,7 @@ class FirebaseService {
 
       final QuerySnapshot snapshot = await _getWithAuthRetry(
         _firestore.collection('schools'),
+        label: 'schools',
       );
       return snapshot.docs.map((doc) {
         return School.fromFirestore(doc.data() as Map<String, dynamic>, doc.id);
@@ -665,7 +675,10 @@ class FirebaseService {
     try {
       final q = _scopedSchool(_firestore.collection('devices'));
       if (q == null) return [];
-      final QuerySnapshot snapshot = await _getWithAuthRetry(q);
+      final QuerySnapshot snapshot = await _getWithAuthRetry(
+        q,
+        label: 'devices',
+      );
       return snapshot.docs.map((doc) {
         return Device.fromFirestore(doc.data() as Map<String, dynamic>, doc.id);
       }).toList();
@@ -725,15 +738,24 @@ class FirebaseService {
   /// [deviceId] to narrow to a single device.
   static Future<List<DeviceEnrollment>> getDeviceEnrollments({
     String? deviceId,
+    /// true = ask the server (exact). Use it right before choosing a free
+    /// fingerprint slot; screens that only display can read the cache.
+    bool fresh = false,
   }) async {
     try {
-      final base = _scopedSchool(_firestore.collection('device_enrollments'));
-      if (base == null) return [];
-      Query<Map<String, dynamic>> q = base;
+      // Not school-scoped: fingerprint slots belong to the physical device,
+      // which several schools can share, and the api server writes these
+      // docs without a schoolId. Scoping hid every used slot, so the app
+      // offered slot #1 and would overwrite someone else's fingerprint.
+      Query<Map<String, dynamic>> q =
+          _firestore.collection('device_enrollments');
       if (deviceId != null && deviceId.isNotEmpty) {
         q = q.where('deviceId', isEqualTo: deviceId);
       }
-      final snapshot = await _getWithAuthRetry(q);
+      final snapshot = await _getWithAuthRetry(
+        q,
+        label: fresh ? null : 'device_enrollments',
+      );
       final results =
           snapshot.docs
               .map((doc) => DeviceEnrollment.fromFirestore(doc.data(), doc.id))
@@ -807,7 +829,7 @@ class FirebaseService {
   static Future<List<app_user.AppUser>> getUsers() async {
     try {
       final QuerySnapshot snapshot =
-          await _scoped(_firestore.collection('users')).get();
+          await FastRead.query(_scoped(_firestore.collection('users')), 'users');
       return snapshot.docs.map((doc) {
         return app_user.AppUser.fromFirestore(
           doc.data() as Map<String, dynamic>,
@@ -950,7 +972,7 @@ class FirebaseService {
         explicitSchoolId: schoolId,
       );
       if (q == null) return [];
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'sessions');
       final sessions =
           snap.docs.map((d) => Session.fromFirestore(d.data(), d.id)).toList()
             ..sort((a, b) => b.date.compareTo(a.date));
@@ -963,12 +985,13 @@ class FirebaseService {
   // Get sessions for a specific school
   static Future<List<Session>> getSchoolSessions(String schoolId) async {
     try {
-      final QuerySnapshot snapshot =
-          await _firestore
-              .collection('sessions')
-              .where('schoolId', isEqualTo: schoolId)
-              .orderBy('date', descending: true)
-              .get();
+      final QuerySnapshot snapshot = await FastRead.query(
+        _firestore
+            .collection('sessions')
+            .where('schoolId', isEqualTo: schoolId)
+            .orderBy('date', descending: true),
+        'sessions',
+      );
       return snapshot.docs.map((doc) {
         return Session.fromFirestore(
           doc.data() as Map<String, dynamic>,
@@ -978,11 +1001,12 @@ class FirebaseService {
     } catch (e) {
       // If index doesn't exist yet, try without orderBy
       try {
-        final QuerySnapshot snapshot =
-            await _firestore
-                .collection('sessions')
-                .where('schoolId', isEqualTo: schoolId)
-                .get();
+        final QuerySnapshot snapshot = await FastRead.query(
+          _firestore
+              .collection('sessions')
+              .where('schoolId', isEqualTo: schoolId),
+          'sessions',
+        );
         final sessions =
             snapshot.docs.map((doc) {
               return Session.fromFirestore(
@@ -1009,6 +1033,7 @@ class FirebaseService {
   }) async {
     try {
       final QuerySnapshot snapshot = await _getWithAuthRetry(
+        label: 'api_logs_recent',
         _firestore
             .collection('api_logs')
             .orderBy('timestamp', descending: true)
@@ -1045,7 +1070,7 @@ class FirebaseService {
         explicitSchoolId: schoolId,
       );
       if (q == null) return [];
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'teachers');
       return snap.docs
           .map((d) => Teacher.fromFirestore(d.data(), d.id))
           .toList();
@@ -1100,7 +1125,7 @@ class FirebaseService {
         explicitSchoolId: schoolId,
       );
       if (q == null) return [];
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'classes');
       return snap.docs
           .map((d) => ClassGroup.fromFirestore(d.data(), d.id))
           .toList();
@@ -1163,7 +1188,7 @@ class FirebaseService {
         _firestore.collection('parents'),
         explicitSchoolId: schoolId,
       );
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'parents');
       return snap.docs
           .map((d) => app_parent.Parent.fromFirestore(d.data(), d.id))
           .toList();
@@ -1456,8 +1481,9 @@ class FirebaseService {
 
   static Future<SystemConfig> getSystemConfig() async {
     try {
-      final doc =
-          await _firestore.collection('system').doc(_systemConfigDocId).get();
+      final doc = await FastRead.doc(
+        _firestore.collection('system').doc(_systemConfigDocId),
+      );
       if (!doc.exists) {
         return const SystemConfig();
       }
@@ -1487,7 +1513,7 @@ class FirebaseService {
         explicitSchoolId: schoolId,
       );
       if (q == null) return [];
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'workers');
       return snap.docs
           .map((d) => Worker.fromFirestore(d.data(), d.id))
           .toList();
@@ -1544,7 +1570,7 @@ class FirebaseService {
         explicitSchoolId: schoolId,
       );
       if (q == null) return [];
-      final snap = await q.get();
+      final snap = await FastRead.query(q, 'worker_time_off');
       final list =
           snap.docs
               .map((d) => StaffTimeOff.fromFirestore(d.data(), d.id))
@@ -1635,7 +1661,7 @@ class FirebaseService {
           explicitSchoolId: schoolId,
         );
         if (q == null) return [];
-        final snap = await q.get();
+        final snap = await FastRead.query(q, 'roles');
         final roles =
             snap.docs.map((d) => Role.fromFirestore(d.data(), d.id)).toList();
         roles.sort(
@@ -1649,7 +1675,7 @@ class FirebaseService {
       final targetSchoolId = schoolId ?? session?.schoolId;
       if (targetSchoolId == null || targetSchoolId.isEmpty) return [];
 
-      final snap = await _firestore.collection('roles').get();
+      final snap = await FastRead.query(_firestore.collection('roles'), 'roles_all');
       final roles =
           snap.docs
               .map((d) => Role.fromFirestore(d.data(), d.id))

@@ -4,6 +4,8 @@ import '../../models/role.dart';
 import '../../models/school.dart';
 import '../../services/auth_service.dart';
 import '../../services/firebase_service.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import 'role_employees_screen.dart';
 
@@ -57,7 +59,6 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final roles = await FirebaseService.getRoles();
       if (!mounted) return;
@@ -70,7 +71,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Error loading roles: $e')));
+      ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
     }
   }
 
@@ -78,7 +79,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
     if (widget.schools.isNotEmpty) return widget.schools;
     final sessionId = AuthService.currentSchoolId;
     if (sessionId != null && sessionId.isNotEmpty) {
-      return [School(id: sessionId, name: 'Your school')];
+      return [School(id: sessionId, name: 'Your ${T.v.l(T.v.org)}')];
     }
     return const [];
   }
@@ -103,18 +104,15 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
     return AdminListScaffold(
-      title: widget.titleOverride ?? 'Roles',
-      subtitle:
-          widget.subtitleOverride ??
-          (widget.showSchoolFilter
-              ? 'Define additional staff role labels per school'
-              : 'Define additional staff role labels for your school'),
-      searchHint: 'Search by name or description...',
+      title:
+          widget.titleOverride ??
+          adminCountTitle(_roles.length, 'custom role', 'custom roles'),
+      searchHint: 'Search roles',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: _effectiveSchools,
@@ -122,26 +120,38 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter:
           widget.showSchoolFilter && _effectiveSchools.length > 1,
-      addButtonLabel: 'Add Role',
       onAddPressed: _showFormDialog,
       listContent:
           filtered.isEmpty
-              ? const AdminEmptyState(
-                icon: Icons.badge_outlined,
-                message: 'No roles yet',
-              )
-              : AdminListCard(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: filtered.length,
-                  separatorBuilder:
-                      (_, __) => Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                  itemBuilder: (_, i) => _buildRow(filtered[i]),
-                ),
+              ? (_roles.isEmpty
+                  ? ZEmpty(
+                    icon: Icons.badge_outlined,
+                    title: 'No roles yet',
+                    action: OutlinedButton.icon(
+                      onPressed: _showFormDialog,
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add role'),
+                    ),
+                  )
+                  : ZEmpty(
+                    icon: Icons.search_off_rounded,
+                    title: 'No matches',
+                    action: OutlinedButton(
+                      onPressed: () => setState(() {
+                        _searchQuery = '';
+                        _schoolFilter = 'all';
+                      }),
+                      child: const Text('Clear filters'),
+                    ),
+                  ))
+              : ZListCard(
+                children: [
+                  for (final r in filtered)
+                    KeyedSubtree(
+                      key: ValueKey(r.id ?? r.name),
+                      child: _buildRow(r),
+                    ),
+                ],
               ),
     );
   }
@@ -166,87 +176,38 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
     );
   }
 
+  /// icon · role name / description · Inactive tag · ⋮ (edit, delete).
+  /// Row tap opens the people who hold the role.
   Widget _buildRow(Role role) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final initial = role.name.isNotEmpty ? role.name[0].toUpperCase() : '?';
-    final schoolName =
-        _effectiveSchools
-            .firstWhere(
-              (s) => s.id == role.schoolId,
-              orElse: () => const School(name: 'Unassigned'),
-            )
-            .name;
+    final schoolName = _effectiveSchools
+        .where((s) => s.id == role.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
 
-    return InkWell(
+    return AdminPersonRow(
       onTap: () => _openRoleEmployees(role),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-          CircleAvatar(
-            backgroundColor: colorScheme.primary.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              initial,
-              style: TextStyle(
-                color: colorScheme.primary,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  role.name,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    if (widget.showSchoolFilter && _effectiveSchools.length > 1)
-                      schoolName,
-                    if (role.description != null &&
-                        role.description!.isNotEmpty)
-                      role.description!,
-                    if (!role.isActive) 'Inactive',
-                  ].where((s) => s.isNotEmpty).join(' · '),
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.edit,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            tooltip: 'Edit',
-            onPressed: () => _showFormDialog(role: role),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            tooltip: 'Delete',
-            onPressed: () => _confirmDelete(role),
-          ),
-          Icon(
-            Icons.chevron_right,
-            size: 20,
-            color: colorScheme.onSurfaceVariant,
-          ),
-        ],
-      ),
-      ),
+      leading: const ZIconBox(Icons.badge_outlined, size: 32),
+      name: role.name,
+      meta: [
+        role.description,
+        if (widget.showSchoolFilter && _effectiveSchools.length > 1)
+          schoolName,
+      ],
+      trailing:
+          role.isActive ? null : const ZTag('Inactive', tone: ZTone.warn),
+      menu: [
+        AdminRowMenuItem(
+          label: 'Edit',
+          icon: Icons.edit_outlined,
+          onSelected: () => _showFormDialog(role: role),
+        ),
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(role),
+        ),
+      ],
     );
   }
 
@@ -286,7 +247,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                 (dialogCtx, setStateDialog) => AlertDialog(
                   backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
                   title: Text(
-                    isEdit ? 'Edit Role' : 'Add Role',
+                    isEdit ? 'Edit role' : 'Add role',
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.onSurface,
                     ),
@@ -305,7 +266,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                               color: Theme.of(context).colorScheme.onSurface,
                             ),
                             decoration: adminInputDecoration(
-                              'Role name',
+                              'Name',
                               required: true,
                             ),
                           ),
@@ -323,7 +284,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                             DropdownButtonFormField<String?>(
                               value: schoolId,
                               decoration: adminInputDecoration(
-                                'School',
+                                T.v.org,
                                 required: true,
                               ),
                               dropdownColor:
@@ -349,8 +310,6 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                             SwitchListTile(
                               contentPadding: EdgeInsets.zero,
                               value: isActive,
-                              activeColor:
-                                  Theme.of(context).colorScheme.primary,
                               title: Text(
                                 'Active',
                                 style: TextStyle(
@@ -399,7 +358,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                                     schoolId ?? _resolveSchoolId(role: role);
                                 if (name.isEmpty) {
                                   setStateDialog(
-                                    () => formError = 'Role name is required',
+                                    () => formError = 'Name required',
                                   );
                                   return;
                                 }
@@ -408,8 +367,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                                   setStateDialog(
                                     () =>
                                         formError =
-                                            'Could not determine your school. '
-                                            'Sign out and sign in again.',
+                                            'Unknown ${T.v.l(T.v.org)}. Sign in again.',
                                   );
                                   return;
                                 }
@@ -461,12 +419,8 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                                   });
                                 }
                               },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Theme.of(context).colorScheme.primary,
-                        foregroundColor: Colors.white,
-                      ),
                       child: Text(
-                        isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Create'),
+                        isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Create'),
                       ),
                     ),
                   ],
@@ -482,11 +436,11 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Delete role',
+              'Delete ${role.name}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Delete "${role.name}"? This cannot be undone.',
+              "This can't be undone.",
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -512,9 +466,7 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                     Navigator.pop(dialogCtx);
                     final msg =
                         cleared > 0
-                            ? 'Role deleted · '
-                                '$cleared ${cleared == 1 ? 'employee' : 'employees'} '
-                                'unassigned'
+                            ? 'Role deleted · $cleared unassigned'
                             : 'Role deleted';
                     ScaffoldMessenger.of(
                       context,
@@ -528,8 +480,8 @@ class _CustomRolesScreenState extends State<CustomRolesScreen> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),

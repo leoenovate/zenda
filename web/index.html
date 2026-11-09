@@ -33,13 +33,42 @@
   <title>Zenda</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- Firebase SDK -->
+  <!-- Start the app download right away; warm the connections it needs. -->
+  <link rel="preload" href="main.dart.js" as="script">
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+
+  <!-- Instant start screen (removed on Flutter's first frame). -->
+  <style>
+    html, body { margin: 0; height: 100%; background: #F3EEE3; }
+    html.z-dark, html.z-dark body { background: #111111; }
+    #z-splash {
+      position: fixed; inset: 0; z-index: 9999;
+      display: flex; align-items: center; justify-content: center;
+      background: inherit; transition: opacity .22s ease;
+    }
+    #z-splash svg { width: 64px; height: 74px; }
+    #z-splash.z-gone { opacity: 0; pointer-events: none; }
+  </style>
+  <script>
+    // Match the app's saved theme (ThemeController → pref.theme_mode).
+    (function () {
+      try {
+        var m = localStorage.getItem('flutter.pref.theme_mode');
+        m = m ? JSON.parse(m) : 'system';
+        var dark = m === 'dark' || (m !== 'light' &&
+          window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+        if (dark) document.documentElement.className = 'z-dark';
+      } catch (e) {}
+    })();
+  </script>
+
+  <!-- Firebase Analytics, loaded after the app is on screen so it never
+       competes with the app download (the app uses its own Firebase SDK). -->
   <script type="module">
-    // Import the functions you need from the SDKs you need
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-    import { getAnalytics } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-analytics.js";
-    import { getFirestore } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
-    import { getAuth } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+    async function startAnalytics() {
+    const { initializeApp } = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js");
+    const { getAnalytics } = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-analytics.js");
 
     // Your web app's Firebase configuration
     const firebaseConfig = {
@@ -53,13 +82,102 @@
     };
 
     // Initialize Firebase
-    const app = initializeApp(firebaseConfig);
-    const analytics = getAnalytics(app);
-    const firestore = getFirestore(app);
-    const auth = getAuth(app);
+    const app = initializeApp(firebaseConfig, 'zenda-analytics');
+    getAnalytics(app);
+    }
+    window.addEventListener('flutter-first-frame', function () {
+      setTimeout(function () { startAnalytics().catch(function () {}); }, 3000);
+    }, { once: true });
   </script>
 </head>
 <body>
+  <div id="z-splash" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="98.0 43.0 233.0 270.0" aria-hidden="true" width="64" height="74"> <path id="connectors" fill="#C65A1F" fill-rule="nonzero" d="M 289.712 73.296 A 9.000 9.000 0 0 0 294.288 90.704 L 138.288 131.704 A 9.000 9.000 0 0 0 133.712 114.296 L 289.712 73.296 Z M 129.086 128.762 A 9.000 9.000 0 0 0 142.914 117.238 L 212.914 201.238 A 9.000 9.000 0 0 0 199.086 212.762 L 129.086 128.762 Z M 217.923 154.560 A 9.000 9.000 0 0 0 232.077 143.440 L 298.077 227.440 A 9.000 9.000 0 0 0 283.923 238.560 L 217.923 154.560 Z M 288.632 224.317 A 9.000 9.000 0 0 0 293.368 241.683 L 139.368 283.683 A 9.000 9.000 0 0 0 134.632 266.317 L 288.632 224.317 Z"/> <path id="dots" fill="#C65A1F" fill-rule="nonzero" d="M 254.000 82.000 A 38.000 38.000 0 0 1 330.000 82.000 A 38.000 38.000 0 0 1 254.000 82.000 Z M 99.000 123.000 A 37.000 37.000 0 0 1 173.000 123.000 A 37.000 37.000 0 0 1 99.000 123.000 Z M 204.000 149.000 A 21.000 21.000 0 0 1 246.000 149.000 A 21.000 21.000 0 0 1 204.000 149.000 Z M 185.000 207.000 A 21.000 21.000 0 0 1 227.000 207.000 A 21.000 21.000 0 0 1 185.000 207.000 Z M 254.000 233.000 A 37.000 37.000 0 0 1 328.000 233.000 A 37.000 37.000 0 0 1 254.000 233.000 Z M 100.000 275.000 A 37.000 37.000 0 0 1 174.000 275.000 A 37.000 37.000 0 0 1 100.000 275.000 Z"/></svg>
+  </div>
+  <script>
+    (function () {
+      function hide() {
+        var s = document.getElementById('z-splash');
+        if (!s) return;
+        s.className = 'z-gone';
+        setTimeout(function () { s.remove(); }, 260);
+      }
+      window.addEventListener('flutter-first-frame', hide, { once: true });
+      // Safety net: never cover the app, even if the event is missed.
+      setTimeout(hide, 20000);
+    })();
+  </script>
+  <!-- Over-the-air update helper (used by lib/services/app_update). -->
+  <script>
+    (function () {
+      var bundle = ['index.html', 'flutter_bootstrap.js', 'main.dart.js'];
+
+      // Drop the one-off ?zv=<build> cache-buster once the page has loaded.
+      try {
+        var here = new URL(window.location.href);
+        if (here.searchParams.has('zv')) {
+          here.searchParams.delete('zv');
+          history.replaceState(history.state, '', here.toString());
+        }
+      } catch (e) {}
+
+      // Fetch the new bundle past every cache so the switch loads instantly.
+      function warm() {
+        return Promise.all(bundle.map(function (file) {
+          return fetch(new URL(file, document.baseURI).toString(), {
+            cache: 'reload',
+            credentials: 'same-origin'
+          }).then(function (r) { return r.ok ? r.arrayBuffer() : null; })
+            .catch(function () { return null; });
+        }));
+      }
+
+      // Service workers and Cache Storage are the usual reasons a browser
+      // keeps an old build; remove both before switching.
+      function clean() {
+        var jobs = [];
+        try {
+          if ('serviceWorker' in navigator) {
+            jobs.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+              return Promise.all(regs.map(function (r) { return r.unregister(); }));
+            }));
+          }
+        } catch (e) {}
+        try {
+          if (window.caches) {
+            jobs.push(caches.keys().then(function (keys) {
+              return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+            }));
+          }
+        } catch (e) {}
+        return Promise.all(jobs).catch(function () {});
+      }
+
+      function reload(build, bypass) {
+        var done = false;
+        function go() {
+          if (done) return;
+          done = true;
+          if (bypass) {
+            var url = new URL(window.location.href);
+            url.searchParams.set('zv', build);
+            window.location.replace(url.toString());
+          } else {
+            window.location.reload();
+          }
+        }
+        // Never wait more than 4 s for the cleanup / prefetch.
+        setTimeout(go, 4000);
+        return clean().then(warm).then(go, go);
+      }
+
+      function get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+      function set(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
+      function del(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
+
+      window.zendaUpdate = { warm: warm, reload: reload, get: get, set: set, del: del };
+    })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

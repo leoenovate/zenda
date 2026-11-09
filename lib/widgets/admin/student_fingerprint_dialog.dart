@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 
 import '../../models/student.dart';
 import '../../services/firebase_service.dart';
+import '../../theme/zenda_ui.dart';
 import '../student_form/steps/fingerprint_step.dart';
 
-/// Opens fingerprint capture for a student and persists the result to Firestore.
+/// Opens fingerprint capture for a `students/` record (a "member" on
+/// screen) and persists the result to Firestore. Saves automatically as soon
+/// as a new fingerprint is captured: Enroll → Scan = 2 taps.
 Future<bool> showStudentFingerprintDialog({
   required BuildContext context,
   required Student student,
@@ -44,6 +47,14 @@ class _StudentFingerprintDialogState extends State<_StudentFingerprintDialog> {
 
   void _onChanged(String key, dynamic value) {
     setState(() => widget.formData[key] = value);
+    // FingerprintStep reports the sample, then its timestamp, then closes
+    // its own scanner dialog — save on the next frame, once it has closed.
+    if (key == 'fingerprintTimestamp' &&
+        widget.formData['fingerprintData'] != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_isSaving) _save();
+      });
+    }
   }
 
   Future<void> _save() async {
@@ -67,49 +78,48 @@ class _StudentFingerprintDialogState extends State<_StudentFingerprintDialog> {
       if (!mounted) return;
       setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error saving fingerprint: $e')),
+        SnackBar(content: Text('Save failed: $e')),
       );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
     final hasFingerprint = widget.formData['fingerprintData'] != null;
 
     return AlertDialog(
+      actionsAlignment: MainAxisAlignment.end,
       title: Row(
         children: [
+          const ZIconBox(Icons.fingerprint, size: 36),
+          const SizedBox(width: 12),
           Expanded(
             child: Text(
               'Enroll ${widget.student.name}',
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.2,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
             ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.close),
-            onPressed: _isSaving ? null : () => Navigator.pop(context, false),
           ),
         ],
       ),
-      content: SizedBox(
-        width: 400,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'Scan the student fingerprint on the connected sensor.',
-              style: TextStyle(
-                color: colorScheme.onSurfaceVariant,
-                fontSize: 13,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              FingerprintStep(
+                formData: widget.formData,
+                onChanged: _onChanged,
               ),
-              textAlign: TextAlign.center,
-            ),
-            FingerprintStep(
-              formData: widget.formData,
-              onChanged: _onChanged,
-            ),
-          ],
+            ],
+          ),
         ),
       ),
       actions: [
@@ -117,7 +127,7 @@ class _StudentFingerprintDialogState extends State<_StudentFingerprintDialog> {
           onPressed: _isSaving ? null : () => Navigator.pop(context, false),
           child: const Text('Cancel'),
         ),
-        FilledButton(
+        ElevatedButton(
           onPressed: _isSaving || !hasFingerprint ? null : _save,
           child:
               _isSaving

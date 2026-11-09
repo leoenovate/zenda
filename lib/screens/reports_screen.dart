@@ -4,12 +4,18 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../widgets/z_loading.dart';
+
 import '../models/attendance.dart';
 import '../models/school.dart';
 import '../models/session.dart';
 import '../models/student.dart';
 import '../services/auth_service.dart';
 import '../services/firebase_service.dart';
+import '../theme/app_colors.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import '../utils/responsive_builder.dart';
 import '../widgets/theme/theme_switcher.dart';
 
@@ -61,7 +67,7 @@ class _ReportsViewState extends State<ReportsView> {
 
       if (!isOwner && (scopedSchoolId == null || scopedSchoolId.isEmpty)) {
         throw Exception(
-          'This account is not assigned to a school. Ask the system owner to set a schoolId on your user profile.',
+          'No ${T.v.l(T.v.org)} linked to this account.',
         );
       }
 
@@ -110,41 +116,33 @@ class _ReportsViewState extends State<ReportsView> {
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) {
-      return Center(
-        child: CircularProgressIndicator(
-          valueColor: AlwaysStoppedAnimation<Color>(
-            Theme.of(context).colorScheme.primary,
-          ),
-        ),
-      );
-    }
+    if (_isLoading) return const ZLoading();
 
     if (_snapshot == null) {
       return Center(
         child: Padding(
           padding: context.screenPadding,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.insights_rounded,
-                size: 52,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-              SizedBox(height: context.spacingSm),
-              Text(
-                _loadError ?? 'No report data available.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              SizedBox(height: context.spacingMd),
-              ElevatedButton.icon(
-                onPressed: _loadData,
-                icon: const Icon(Icons.refresh_rounded),
-                label: const Text('Retry'),
-              ),
-            ],
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ZEmpty(
+                  icon: Icons.insights_rounded,
+                  title: 'Reports unavailable',
+                  action: ElevatedButton.icon(
+                    onPressed: _loadData,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Retry'),
+                  ),
+                ),
+                if (_loadError != null) ...[
+                  const SizedBox(height: 10),
+                  _buildSoftWarning(_loadError!),
+                ],
+              ],
+            ),
           ),
         ),
       );
@@ -156,20 +154,47 @@ class _ReportsViewState extends State<ReportsView> {
       onRefresh: _loadData,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final spacing = context.spacingMd;
-          final twoColumns = constraints.maxWidth >= 1040;
+          final spacing = context.isMobile ? 12.0 : 14.0;
+          final padding = context.screenPadding;
+          final innerWidth =
+              constraints.maxWidth - padding.horizontal;
+          final twoColumns = innerWidth >= 880;
           final cardWidth =
-              twoColumns
-                  ? (constraints.maxWidth - spacing) / 2
-                  : constraints.maxWidth;
+              twoColumns ? (innerWidth - spacing) / 2 : innerWidth;
 
           return SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: context.screenPadding,
+            padding: padding,
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _buildHeroCard(metrics),
+                ZPageHeader(
+                  title: 'Attendance',
+                  actions: [
+                    OutlinedButton.icon(
+                      onPressed: _loadData,
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('Refresh'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                ZFilterChips(
+                  labels: [for (final r in _ReportRange.values) r.label],
+                  selected: _ReportRange.values.indexOf(_selectedRange),
+                  onSelected: (i) {
+                    final range = _ReportRange.values[i];
+                    if (_selectedRange == range) return;
+                    setState(() => _selectedRange = range);
+                  },
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '${DateFormat('MMM d').format(metrics.start)} – ${DateFormat('MMM d, y').format(metrics.end)}',
+                  style: AppTheme.mono(fontSize: 12, color: zMeta(context)),
+                ),
+                const SizedBox(height: 12),
+                _buildKpiGrid(metrics),
                 SizedBox(height: spacing),
                 Wrap(
                   spacing: spacing,
@@ -205,7 +230,7 @@ class _ReportsViewState extends State<ReportsView> {
                       child: _buildHeatmapCard(metrics),
                     ),
                     SizedBox(
-                      width: cardWidth,
+                      width: twoColumns ? innerWidth : cardWidth,
                       child: _buildRecentSessionsCard(metrics),
                     ),
                   ],
@@ -341,8 +366,8 @@ class _ReportsViewState extends State<ReportsView> {
                 label:
                     schoolNamesById[entry.key] ??
                     (entry.key == 'unassigned'
-                        ? 'Unassigned school'
-                        : 'School ${entry.key.substring(0, math.min(4, entry.key.length)).toUpperCase()}'),
+                        ? 'Unassigned ${T.v.l(T.v.org)}'
+                        : '${T.v.org} ${entry.key.substring(0, math.min(4, entry.key.length)).toUpperCase()}'),
                 count: entry.value,
               ),
             )
@@ -354,7 +379,7 @@ class _ReportsViewState extends State<ReportsView> {
             : [
               ...allSchoolFlows.take(4),
               _SchoolSessionPoint(
-                label: 'Other schools',
+                label: 'Other ${T.v.l(T.v.orgs)}',
                 count: allSchoolFlows
                     .skip(4)
                     .fold<int>(0, (sum, item) => sum + item.count),
@@ -414,165 +439,79 @@ class _ReportsViewState extends State<ReportsView> {
     );
   }
 
-  Widget _buildHeroCard(_ReportMetrics metrics) {
-    final scheme = Theme.of(context).colorScheme;
-    final pulsePoints =
-        metrics.attendanceTimeline.length > 14
-            ? metrics.attendanceTimeline.sublist(
-              metrics.attendanceTimeline.length - 14,
-            )
-            : metrics.attendanceTimeline;
+  // ---------------------------------------------------------------------------
+  // Single-hue chart palette (Shift board): present / on time = ink, late =
+  // light orange, absent = action orange, tracks = surfaceContainer. The
+  // attendance rate (present + late) is a neutral grey line above on time.
+  // ---------------------------------------------------------------------------
 
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [scheme.primary, scheme.primaryContainer, scheme.secondary],
-        ),
-        borderRadius: BorderRadius.circular(28),
-        boxShadow: [
-          BoxShadow(
-            color: scheme.primary.withOpacity(0.24),
-            blurRadius: 24,
-            offset: const Offset(0, 14),
-          ),
-        ],
-      ),
-      child: Stack(
-        children: [
-          Positioned(
-            top: -48,
-            right: -36,
-            child: _GlowCircle(
-              color: Colors.white.withOpacity(0.14),
-              size: 160,
-            ),
-          ),
-          Positioned(
-            bottom: -56,
-            left: -24,
-            child: _GlowCircle(
-              color: Colors.white.withOpacity(0.10),
-              size: 148,
-            ),
-          ),
-          Padding(
-            padding: EdgeInsets.all(context.isMobile ? 20 : 28),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Attendance Pulse',
-                            style: Theme.of(
-                              context,
-                            ).textTheme.headlineSmall?.copyWith(
-                              color: scheme.onPrimary,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Diagram-first reporting for sessions, attendance rhythm, and classroom energy.',
-                            style: Theme.of(
-                              context,
-                            ).textTheme.bodyMedium?.copyWith(
-                              color: scheme.onPrimary.withOpacity(0.84),
-                            ),
-                          ),
-                        ],
+  Color get _presentColor => Theme.of(context).colorScheme.onSurface;
+  Color get _lateColor => AppColors.orangeMid;
+  Color get _absentColor => AppColors.orangeAction;
+  Color get _attendanceLineColor => zMeta(context);
+  Color get _onTimeLineColor => Theme.of(context).colorScheme.onSurface;
+
+  FlLine _gridLine(double _) => FlLine(
+    color: Theme.of(context).colorScheme.outlineVariant,
+    strokeWidth: 1,
+    dashArray: const [4, 4],
+  );
+
+  TextStyle get _axisStyle => AppTheme.mono(fontSize: 11, color: zMeta(context));
+
+  /// Numbers in Plex Mono.
+  TextStyle _num(double size, {Color? color}) => AppTheme.mono(
+    fontSize: size,
+    color: color ?? Theme.of(context).colorScheme.onSurface,
+  ).copyWith(fontWeight: FontWeight.w600, height: 1.1);
+
+  Widget _buildKpiGrid(_ReportMetrics metrics) {
+    final scheme = Theme.of(context).colorScheme;
+    final hasBiometric = metrics.activitySuccessRate != null;
+    final items = <(String, String)>[
+      ('On time', '${metrics.onTimeRate.toStringAsFixed(0)}%'),
+      ('Active ${T.v.l(T.v.shifts)}', '${metrics.activeSessions}'),
+      ('Logs', '${metrics.totalAttendanceRecords}'),
+      hasBiometric
+          ? ('Scan success', '${metrics.activitySuccessRate!.toStringAsFixed(0)}%')
+          : ('${T.v.shift} links', '${metrics.totalAssignments}'),
+    ];
+    return ZCard(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      child: LayoutBuilder(
+        builder: (context, c) {
+          final cols = c.maxWidth < 520 ? 2 : 4;
+          const gap = 12.0;
+          final w = (c.maxWidth - gap * (cols - 1)) / cols;
+          return Wrap(
+            spacing: gap,
+            runSpacing: 14,
+            children: [
+              for (final item in items)
+                SizedBox(
+                  width: w,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        item.$1,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: 'Refresh report data',
-                      onPressed: _loadData,
-                      icon: Icon(
-                        Icons.refresh_rounded,
-                        color: scheme.onPrimary,
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: context.spacingSm),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: _ReportRange.values.map(_buildRangeChip).toList(),
-                ),
-                SizedBox(height: context.spacingMd),
-                Text(
-                  '${metrics.attendanceRate.toStringAsFixed(0)}%',
-                  style: Theme.of(context).textTheme.displayMedium?.copyWith(
-                    color: scheme.onPrimary,
-                    fontWeight: FontWeight.w900,
-                    height: 0.95,
+                      const SizedBox(height: 4),
+                      Text(item.$2, style: _num(22)),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  'attendance strength across ${metrics.totalStudents} students and ${metrics.sessionsInRange} sessions in ${metrics.range.label.toLowerCase()}',
-                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                    color: scheme.onPrimary.withOpacity(0.88),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '${DateFormat('MMM d').format(metrics.start)} - ${DateFormat('MMM d, y').format(metrics.end)}'
-                  '${metrics.recentActivityCount > 0 ? ' · ${metrics.recentActivityCount} recent device events' : ''}',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: scheme.onPrimary.withOpacity(0.76),
-                  ),
-                ),
-                SizedBox(height: context.spacingMd),
-                _buildHeroSparkline(pulsePoints),
-                SizedBox(height: context.spacingMd),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  children: [
-                    _buildHeroStat(
-                      icon: Icons.task_alt_rounded,
-                      label: 'On time',
-                      value: '${metrics.onTimeRate.toStringAsFixed(0)}%',
-                    ),
-                    _buildHeroStat(
-                      icon: Icons.event_available_rounded,
-                      label: 'Active sessions',
-                      value: '${metrics.activeSessions}',
-                    ),
-                    _buildHeroStat(
-                      icon: Icons.fact_check_outlined,
-                      label: 'Attendance logs',
-                      value: '${metrics.totalAttendanceRecords}',
-                    ),
-                    _buildHeroStat(
-                      icon:
-                          metrics.activitySuccessRate != null
-                              ? Icons.fingerprint_rounded
-                              : Icons.hub_rounded,
-                      label:
-                          metrics.activitySuccessRate != null
-                              ? 'Biometric success'
-                              : 'Session links',
-                      value:
-                          metrics.activitySuccessRate != null
-                              ? '${metrics.activitySuccessRate!.toStringAsFixed(0)}%'
-                              : '${metrics.totalAssignments}',
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -585,47 +524,47 @@ class _ReportsViewState extends State<ReportsView> {
             ? [
               PieChartSectionData(
                 value: 1,
-                color: scheme.surfaceContainerHigh,
-                radius: 28,
+                color: scheme.surfaceContainer,
+                radius: 18,
                 showTitle: false,
               ),
             ]
             : [
               PieChartSectionData(
                 value: metrics.present.toDouble(),
-                color: scheme.primary,
-                radius: 28,
+                color: _presentColor,
+                radius: 18,
                 showTitle: false,
               ),
               PieChartSectionData(
                 value: metrics.late.toDouble(),
-                color: scheme.secondary,
-                radius: 28,
+                color: _lateColor,
+                radius: 18,
                 showTitle: false,
               ),
               PieChartSectionData(
                 value: metrics.absent.toDouble(),
-                color: scheme.error,
-                radius: 28,
+                color: _absentColor,
+                radius: 18,
                 showTitle: false,
               ),
             ];
 
     return _buildReportCard(
-      title: 'Attendance Mix',
-      subtitle: 'Present, late, and absent balance for the selected window.',
+      title: 'Attendance mix',
+      meta: '$total logs',
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final vertical = constraints.maxWidth < 560;
+          final vertical = constraints.maxWidth < 400;
           final chart = SizedBox(
-            height: 240,
+            height: 170,
             child: Stack(
               alignment: Alignment.center,
               children: [
                 PieChart(
                   PieChartData(
-                    centerSpaceRadius: 66,
-                    sectionsSpace: 3,
+                    centerSpaceRadius: 58,
+                    sectionsSpace: 2,
                     startDegreeOffset: -90,
                     sections: sections,
                   ),
@@ -635,16 +574,12 @@ class _ReportsViewState extends State<ReportsView> {
                   children: [
                     Text(
                       '${metrics.attendanceRate.toStringAsFixed(0)}%',
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(fontWeight: FontWeight.w800),
+                      style: _num(26),
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'attendance',
-                      style: TextStyle(
-                        color: scheme.onSurfaceVariant,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      'Attendance',
+                      style: TextStyle(color: zMeta(context), fontSize: 12.5),
                     ),
                   ],
                 ),
@@ -658,35 +593,34 @@ class _ReportsViewState extends State<ReportsView> {
                 label: 'Present',
                 count: metrics.present,
                 total: total,
-                color: scheme.primary,
+                color: _presentColor,
               ),
-              SizedBox(height: context.spacingSm),
               _buildLegendTile(
                 label: 'Late',
                 count: metrics.late,
                 total: total,
-                color: scheme.secondary,
+                color: _lateColor,
               ),
-              SizedBox(height: context.spacingSm),
               _buildLegendTile(
                 label: 'Absent',
                 count: metrics.absent,
                 total: total,
-                color: scheme.error,
+                color: _absentColor,
+                last: true,
               ),
             ],
           );
 
           if (vertical) {
             return Column(
-              children: [chart, SizedBox(height: context.spacingSm), legend],
+              children: [chart, const SizedBox(height: 12), legend],
             );
           }
 
           return Row(
             children: [
               Expanded(child: chart),
-              SizedBox(width: context.spacingSm),
+              const SizedBox(width: 16),
               Expanded(child: legend),
             ],
           );
@@ -707,52 +641,29 @@ class _ReportsViewState extends State<ReportsView> {
       0,
       (maxValue, point) => math.max(maxValue, point.total),
     );
-    final busiestDay =
-        points.isEmpty
-            ? null
-            : points.reduce((a, b) => a.total >= b.total ? a : b);
+    final maxY = math.max(4.0, maxCount.toDouble() + 2);
 
     return _buildReportCard(
-      title: 'Daily Mix',
-      subtitle:
-          'Stacked attendance bars showing how each day splits into present, late, and absent.',
-      footer:
-          busiestDay == null || busiestDay.total == 0
-              ? 'No daily attendance breakdown is available for this range yet.'
-              : '${DateFormat('EEE, MMM d').format(busiestDay.date)} carried the heaviest load with ${busiestDay.total} attendance logs.',
+      title: 'Daily mix',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: [
-              _buildLineLegend(color: scheme.primary, label: 'Present'),
-              _buildLineLegend(color: scheme.secondary, label: 'Late'),
-              _buildLineLegend(color: scheme.error, label: 'Absent'),
-            ],
-          ),
-          SizedBox(height: context.spacingSm),
           if (maxCount == 0)
             _buildEmptyChartPlaceholder(
               icon: Icons.stacked_bar_chart_rounded,
-              text: 'Attendance bars will appear once daily records exist.',
+              text: 'No data yet',
             )
           else
             SizedBox(
-              height: 250,
+              height: 180,
               child: BarChart(
                 BarChartData(
-                  maxY: math.max(4.0, maxCount.toDouble() + 2),
+                  maxY: maxY,
                   alignment: BarChartAlignment.spaceAround,
                   gridData: FlGridData(
                     show: true,
                     drawVerticalLine: false,
-                    getDrawingHorizontalLine:
-                        (value) => FlLine(
-                          color: scheme.outlineVariant.withOpacity(0.35),
-                          strokeWidth: 1,
-                        ),
+                    getDrawingHorizontalLine: _gridLine,
                   ),
                   borderData: FlBorderData(show: false),
                   barTouchData: BarTouchData(enabled: false),
@@ -771,10 +682,7 @@ class _ReportsViewState extends State<ReportsView> {
                           if (value % 1 != 0) return const SizedBox.shrink();
                           return Text(
                             value.toInt().toString(),
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 11,
-                            ),
+                            style: _axisStyle,
                           );
                         },
                       ),
@@ -792,10 +700,7 @@ class _ReportsViewState extends State<ReportsView> {
                             padding: const EdgeInsets.only(top: 8),
                             child: Text(
                               DateFormat('E').format(points[index].date),
-                              style: TextStyle(
-                                color: scheme.onSurfaceVariant,
-                                fontSize: 11,
-                              ),
+                              style: _axisStyle,
                             ),
                           );
                         },
@@ -813,9 +718,14 @@ class _ReportsViewState extends State<ReportsView> {
                           barRods: [
                             BarChartRodData(
                               toY: totalY,
-                              width: 18,
-                              color: scheme.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(6),
+                              width: 16,
+                              color: scheme.surfaceContainer,
+                              borderRadius: BorderRadius.circular(5),
+                              backDrawRodData: BackgroundBarChartRodData(
+                                show: true,
+                                toY: maxY,
+                                color: scheme.surfaceContainer,
+                              ),
                               rodStackItems:
                                   totalY == 0
                                       ? const []
@@ -823,17 +733,17 @@ class _ReportsViewState extends State<ReportsView> {
                                         BarChartRodStackItem(
                                           0,
                                           presentY,
-                                          scheme.primary,
+                                          _presentColor,
                                         ),
                                         BarChartRodStackItem(
                                           presentY,
                                           lateY,
-                                          scheme.secondary,
+                                          _lateColor,
                                         ),
                                         BarChartRodStackItem(
                                           lateY,
                                           totalY,
-                                          scheme.error,
+                                          _absentColor,
                                         ),
                                       ],
                             ),
@@ -843,43 +753,32 @@ class _ReportsViewState extends State<ReportsView> {
                 ),
               ),
             ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 18,
+            runSpacing: 8,
+            children: [
+              _buildLineLegend(color: _presentColor, label: 'Present'),
+              _buildLineLegend(color: _lateColor, label: 'Late'),
+              _buildLineLegend(color: _absentColor, label: 'Absent'),
+            ],
+          ),
         ],
       ),
     );
   }
 
   Widget _buildTrendCard(_ReportMetrics metrics) {
-    final scheme = Theme.of(context).colorScheme;
     final linePoints = metrics.attendanceTimeline;
     final titleInterval = math.max(1, linePoints.length ~/ 6);
-    final bestDay =
-        linePoints.isEmpty
-            ? null
-            : linePoints.reduce((a, b) {
-              return a.attendanceRate >= b.attendanceRate ? a : b;
-            });
 
     return _buildReportCard(
-      title: 'Attendance Signals',
-      subtitle:
-          'Participation and punctuality moving across the selected range.',
-      footer:
-          bestDay == null || bestDay.total == 0
-              ? 'No attendance activity has been captured yet in this range.'
-              : '${DateFormat('EEE, MMM d').format(bestDay.date)} peaked at ${bestDay.attendanceRate.toStringAsFixed(0)}% attendance.',
+      title: 'Attendance trend',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              _buildLineLegend(color: scheme.primary, label: 'Attendance'),
-              SizedBox(width: context.spacingSm),
-              _buildLineLegend(color: scheme.secondary, label: 'On time'),
-            ],
-          ),
-          SizedBox(height: context.spacingSm),
           SizedBox(
-            height: 250,
+            height: 180,
             child: LineChart(
               LineChartData(
                 minY: 0,
@@ -888,11 +787,7 @@ class _ReportsViewState extends State<ReportsView> {
                   show: true,
                   drawVerticalLine: false,
                   horizontalInterval: 25,
-                  getDrawingHorizontalLine:
-                      (value) => FlLine(
-                        color: scheme.outlineVariant.withOpacity(0.35),
-                        strokeWidth: 1,
-                      ),
+                  getDrawingHorizontalLine: _gridLine,
                 ),
                 borderData: FlBorderData(show: false),
                 titlesData: FlTitlesData(
@@ -908,13 +803,7 @@ class _ReportsViewState extends State<ReportsView> {
                       reservedSize: 40,
                       interval: 25,
                       getTitlesWidget: (value, meta) {
-                        return Text(
-                          '${value.toInt()}%',
-                          style: TextStyle(
-                            color: scheme.onSurfaceVariant,
-                            fontSize: 11,
-                          ),
-                        );
+                        return Text('${value.toInt()}%', style: _axisStyle);
                       },
                     ),
                   ),
@@ -937,13 +826,7 @@ class _ReportsViewState extends State<ReportsView> {
                         ).format(linePoints[index].date);
                         return Padding(
                           padding: const EdgeInsets.only(top: 8),
-                          child: Text(
-                            label,
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 11,
-                            ),
-                          ),
+                          child: Text(label, style: _axisStyle),
                         );
                       },
                     ),
@@ -960,13 +843,11 @@ class _ReportsViewState extends State<ReportsView> {
                           );
                         }).toList(),
                     isCurved: true,
-                    color: scheme.primary,
-                    barWidth: 3,
+                    preventCurveOverShooting: true,
+                    color: _attendanceLineColor,
+                    barWidth: 2,
+                    isStrokeCapRound: true,
                     dotData: const FlDotData(show: false),
-                    belowBarData: BarAreaData(
-                      show: true,
-                      color: scheme.primary.withOpacity(0.16),
-                    ),
                   ),
                   LineChartBarData(
                     spots:
@@ -977,14 +858,28 @@ class _ReportsViewState extends State<ReportsView> {
                           );
                         }).toList(),
                     isCurved: true,
-                    color: scheme.secondary,
+                    preventCurveOverShooting: true,
+                    color: _onTimeLineColor,
                     barWidth: 2.5,
+                    isStrokeCapRound: true,
                     dotData: const FlDotData(show: false),
-                    dashArray: const [6, 3],
+                    belowBarData: BarAreaData(
+                      show: true,
+                      color: _onTimeLineColor.withValues(alpha: 0.06),
+                    ),
                   ),
                 ],
               ),
             ),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 18,
+            runSpacing: 8,
+            children: [
+              _buildLineLegend(color: _onTimeLineColor, label: 'On time'),
+              _buildLineLegend(color: _attendanceLineColor, label: 'Attendance'),
+            ],
           ),
         ],
       ),
@@ -1003,30 +898,19 @@ class _ReportsViewState extends State<ReportsView> {
       0,
       (maxValue, point) => math.max(maxValue, point.count),
     );
-    final peakDay =
-        visibleTimeline.isEmpty
-            ? null
-            : visibleTimeline.reduce((a, b) => a.count >= b.count ? a : b);
+    final maxY = math.max(4.0, maxCount.toDouble() + 1);
 
     return _buildReportCard(
-      title: 'Session Flow',
-      subtitle:
-          visibleTimeline.length == metrics.sessionTimeline.length
-              ? 'How many sessions ran each day in the selected window.'
-              : 'Latest 14 days inside the selected reporting window.',
-      footer:
-          peakDay == null || peakDay.count == 0
-              ? 'No sessions have been created in this range yet.'
-              : '${DateFormat('EEE, MMM d').format(peakDay.date)} carried the heaviest load with ${peakDay.count} sessions.',
+      title: '${T.v.shift} flow',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Wrap(
-            spacing: 12,
+            spacing: 28,
             runSpacing: 12,
             children: [
               _buildMiniMetric(
-                label: 'Sessions',
+                label: T.v.shifts,
                 value: '${metrics.sessionsInRange}',
               ),
               _buildMiniMetric(
@@ -1039,22 +923,14 @@ class _ReportsViewState extends State<ReportsView> {
               ),
             ],
           ),
-          SizedBox(height: context.spacingSm),
+          const SizedBox(height: 14),
           SizedBox(
-            height: 230,
+            height: 170,
             child: BarChart(
               BarChartData(
-                maxY: math.max(4.0, maxCount.toDouble() + 1),
+                maxY: maxY,
                 alignment: BarChartAlignment.spaceAround,
-                gridData: FlGridData(
-                  show: true,
-                  drawVerticalLine: false,
-                  getDrawingHorizontalLine:
-                      (value) => FlLine(
-                        color: scheme.outlineVariant.withOpacity(0.35),
-                        strokeWidth: 1,
-                      ),
-                ),
+                gridData: const FlGridData(show: false),
                 borderData: FlBorderData(show: false),
                 barTouchData: BarTouchData(enabled: false),
                 titlesData: FlTitlesData(
@@ -1072,10 +948,7 @@ class _ReportsViewState extends State<ReportsView> {
                         if (value % 1 != 0) return const SizedBox.shrink();
                         return Text(
                           value.toInt().toString(),
-                          style: TextStyle(
-                            color: scheme.onSurfaceVariant,
-                            fontSize: 11,
-                          ),
+                          style: _axisStyle,
                         );
                       },
                     ),
@@ -1096,10 +969,7 @@ class _ReportsViewState extends State<ReportsView> {
                             DateFormat(
                               visibleTimeline.length > 10 ? 'd' : 'E',
                             ).format(point.date),
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 11,
-                            ),
+                            style: _axisStyle,
                           ),
                         );
                       },
@@ -1113,12 +983,13 @@ class _ReportsViewState extends State<ReportsView> {
                         barRods: [
                           BarChartRodData(
                             toY: entry.value.count.toDouble(),
-                            width: 16,
-                            borderRadius: BorderRadius.circular(8),
-                            gradient: LinearGradient(
-                              begin: Alignment.bottomCenter,
-                              end: Alignment.topCenter,
-                              colors: [scheme.primary, scheme.secondary],
+                            width: 14,
+                            borderRadius: BorderRadius.circular(4),
+                            color: scheme.onSurface,
+                            backDrawRodData: BackgroundBarChartRodData(
+                              show: true,
+                              toY: maxY,
+                              color: scheme.surfaceContainer,
                             ),
                           ),
                         ],
@@ -1133,52 +1004,22 @@ class _ReportsViewState extends State<ReportsView> {
   }
 
   Widget _buildWeekdayRhythmCard(_ReportMetrics metrics) {
-    final scheme = Theme.of(context).colorScheme;
     final points = metrics.weekdayRhythm;
     final attendanceDays = points.where((point) => point.volume > 0).toList();
-    final sessionDays = points.where((point) => point.sessions > 0).toList();
-    final bestDay =
-        attendanceDays.isEmpty
-            ? null
-            : attendanceDays.reduce(
-              (a, b) => a.attendanceRate >= b.attendanceRate ? a : b,
-            );
-    final busiestDay =
-        sessionDays.isEmpty
-            ? null
-            : sessionDays.reduce((a, b) => a.sessions >= b.sessions ? a : b);
 
     return _buildReportCard(
-      title: 'Weekday Rhythm',
-      subtitle:
-          'Attendance quality by weekday, pairing overall attendance against on-time performance.',
-      footer:
-          bestDay == null && busiestDay == null
-              ? 'Weekday comparisons will appear after a few attendance records are collected.'
-              : bestDay == null
-              ? 'Session rhythm is visible, but attendance logs are still empty for this range.'
-              : '${bestDay.label} leads at ${bestDay.attendanceRate.toStringAsFixed(0)}% attendance'
-                  '${busiestDay == null || busiestDay.sessions == 0 ? '.' : ', while ${busiestDay.label} carries the most sessions.'}',
+      title: 'Weekday rhythm',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: [
-              _buildLineLegend(color: scheme.primary, label: 'Attendance'),
-              _buildLineLegend(color: scheme.secondary, label: 'On time'),
-            ],
-          ),
-          SizedBox(height: context.spacingSm),
           if (attendanceDays.isEmpty)
             _buildEmptyChartPlaceholder(
               icon: Icons.bar_chart_rounded,
-              text: 'No weekday rhythm is visible yet.',
+              text: 'No data yet',
             )
           else
             SizedBox(
-              height: 250,
+              height: 180,
               child: BarChart(
                 BarChartData(
                   minY: 0,
@@ -1188,11 +1029,7 @@ class _ReportsViewState extends State<ReportsView> {
                     show: true,
                     drawVerticalLine: false,
                     horizontalInterval: 25,
-                    getDrawingHorizontalLine:
-                        (value) => FlLine(
-                          color: scheme.outlineVariant.withOpacity(0.35),
-                          strokeWidth: 1,
-                        ),
+                    getDrawingHorizontalLine: _gridLine,
                   ),
                   borderData: FlBorderData(show: false),
                   barTouchData: BarTouchData(enabled: false),
@@ -1209,13 +1046,7 @@ class _ReportsViewState extends State<ReportsView> {
                         reservedSize: 36,
                         interval: 25,
                         getTitlesWidget: (value, meta) {
-                          return Text(
-                            '${value.toInt()}%',
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 11,
-                            ),
-                          );
+                          return Text('${value.toInt()}%', style: _axisStyle);
                         },
                       ),
                     ),
@@ -1230,13 +1061,7 @@ class _ReportsViewState extends State<ReportsView> {
                           }
                           return Padding(
                             padding: const EdgeInsets.only(top: 8),
-                            child: Text(
-                              points[index].label,
-                              style: TextStyle(
-                                color: scheme.onSurfaceVariant,
-                                fontSize: 11,
-                              ),
-                            ),
+                            child: Text(points[index].label, style: _axisStyle),
                           );
                         },
                       ),
@@ -1251,15 +1076,15 @@ class _ReportsViewState extends State<ReportsView> {
                           barRods: [
                             BarChartRodData(
                               toY: point.attendanceRate,
-                              width: 10,
-                              color: scheme.primary,
-                              borderRadius: BorderRadius.circular(6),
+                              width: 9,
+                              color: _attendanceLineColor,
+                              borderRadius: BorderRadius.circular(4),
                             ),
                             BarChartRodData(
                               toY: point.onTimeRate,
-                              width: 10,
-                              color: scheme.secondary,
-                              borderRadius: BorderRadius.circular(6),
+                              width: 9,
+                              color: _onTimeLineColor,
+                              borderRadius: BorderRadius.circular(4),
                             ),
                           ],
                         );
@@ -1267,6 +1092,15 @@ class _ReportsViewState extends State<ReportsView> {
                 ),
               ),
             ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 18,
+            runSpacing: 8,
+            children: [
+              _buildLineLegend(color: _attendanceLineColor, label: 'Attendance'),
+              _buildLineLegend(color: _onTimeLineColor, label: 'On time'),
+            ],
+          ),
         ],
       ),
     );
@@ -1276,60 +1110,41 @@ class _ReportsViewState extends State<ReportsView> {
     final scheme = Theme.of(context).colorScheme;
     final shares = metrics.schoolShares;
     final total = metrics.schoolSessionTotal;
+    // One hue: ink at falling strengths (orange is reserved for late/absent).
     final palette = [
-      scheme.primary,
-      scheme.secondary,
-      scheme.tertiary,
-      scheme.primaryContainer,
-      scheme.error,
+      for (final a in const [1.0, 0.68, 0.44, 0.28, 0.16])
+        scheme.onSurface.withValues(alpha: a),
     ];
-    final leadingSchool =
-        shares.isEmpty
-            ? null
-            : shares.reduce((a, b) => a.count >= b.count ? a : b);
 
     return _buildReportCard(
-      title: 'School Share',
-      subtitle:
-          'A visual split of session activity across schools inside the selected range.',
-      footer:
-          leadingSchool == null || total == 0
-              ? 'School distribution will appear after sessions are created.'
-              : '${leadingSchool.label} owns ${((leadingSchool.count / total) * 100).toStringAsFixed(0)}% of the visible session volume.',
+      title: '${T.v.org} share',
+      meta: '$total ${T.v.l(total == 1 ? T.v.shift : T.v.shifts)}',
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final vertical = constraints.maxWidth < 560;
+          final vertical = constraints.maxWidth < 400;
           final chart = SizedBox(
-            height: 240,
+            height: 170,
             child:
                 total == 0
                     ? _buildEmptyChartPlaceholder(
                       icon: Icons.pie_chart_outline_rounded,
-                      text: 'No school session share to show yet.',
+                      text: 'No data yet',
                     )
                     : Stack(
                       alignment: Alignment.center,
                       children: [
                         PieChart(
                           PieChartData(
-                            centerSpaceRadius: 62,
-                            sectionsSpace: 3,
+                            centerSpaceRadius: 58,
+                            sectionsSpace: 2,
                             startDegreeOffset: -90,
                             sections:
                                 shares.asMap().entries.map((entry) {
-                                  final share = entry.value;
-                                  final percent = (share.count / total) * 100;
                                   return PieChartSectionData(
-                                    value: share.count.toDouble(),
+                                    value: entry.value.count.toDouble(),
                                     color: palette[entry.key % palette.length],
-                                    radius: 30,
-                                    showTitle: percent >= 12,
-                                    title: '${percent.toStringAsFixed(0)}%',
-                                    titleStyle: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 12,
-                                    ),
+                                    radius: 18,
+                                    showTitle: false,
                                   );
                                 }).toList(),
                           ),
@@ -1339,15 +1154,16 @@ class _ReportsViewState extends State<ReportsView> {
                           children: [
                             Text(
                               '${metrics.schoolCount}',
-                              style: Theme.of(context).textTheme.headlineSmall
-                                  ?.copyWith(fontWeight: FontWeight.w800),
+                              style: _num(26),
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              metrics.schoolCount == 1 ? 'school' : 'schools',
+                              T.v.l(
+                                metrics.schoolCount == 1 ? T.v.org : T.v.orgs,
+                              ),
                               style: TextStyle(
-                                color: scheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w600,
+                                color: zMeta(context),
+                                fontSize: 12.5,
                               ),
                             ),
                           ],
@@ -1360,30 +1176,32 @@ class _ReportsViewState extends State<ReportsView> {
             children:
                 shares.asMap().entries.map((entry) {
                   final share = entry.value;
-                  return Padding(
-                    padding: EdgeInsets.only(
-                      bottom: entry.key == shares.length - 1 ? 0 : 12,
-                    ),
-                    child: _buildLegendTile(
-                      label: share.label,
-                      count: share.count,
-                      total: total,
-                      color: palette[entry.key % palette.length],
-                    ),
+                  return _buildLegendTile(
+                    label: share.label,
+                    count: share.count,
+                    total: total,
+                    color: palette[entry.key % palette.length],
+                    last: entry.key == shares.length - 1,
                   );
                 }).toList(),
           );
 
-          if (vertical) {
+          if (vertical || total == 0) {
             return Column(
-              children: [chart, SizedBox(height: context.spacingSm), legend],
+              children: [
+                chart,
+                if (shares.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  legend,
+                ],
+              ],
             );
           }
 
           return Row(
             children: [
               Expanded(child: chart),
-              SizedBox(width: context.spacingSm),
+              const SizedBox(width: 16),
               Expanded(child: legend),
             ],
           );
@@ -1399,17 +1217,25 @@ class _ReportsViewState extends State<ReportsView> {
       (maxValue, item) => math.max(maxValue, item.count),
     );
 
+    Widget bar(double value, Color color) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: LinearProgressIndicator(
+          value: value.clamp(0.0, 1.0).toDouble(),
+          minHeight: 7,
+          backgroundColor: scheme.surfaceContainer,
+          valueColor: AlwaysStoppedAnimation<Color>(color),
+        ),
+      );
+    }
+
     return _buildReportCard(
-      title: 'Session Load',
-      subtitle:
-          metrics.hasSessionMappings
-              ? 'Where students are concentrated right now.'
-              : 'Sessions exist, but students are not linked to session IDs yet.',
+      title: '${T.v.shift} load',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Wrap(
-            spacing: 12,
+            spacing: 28,
             runSpacing: 12,
             children: [
               _buildMiniMetric(
@@ -1417,75 +1243,79 @@ class _ReportsViewState extends State<ReportsView> {
                 value: '${metrics.totalAssignments}',
               ),
               _buildMiniMetric(
-                label: 'Per student',
+                label: 'Per ${T.v.l(T.v.member)}',
                 value: metrics.averageAssignmentsPerStudent.toStringAsFixed(1),
               ),
               _buildMiniMetric(
-                label: 'Schools',
+                label: T.v.orgs,
                 value: '${metrics.schoolCount}',
               ),
             ],
           ),
-          SizedBox(height: context.spacingSm),
+          const SizedBox(height: 14),
           if (metrics.topSessionLoads.isEmpty)
             _buildEmptyChartPlaceholder(
               icon: Icons.event_busy_outlined,
-              text: 'No sessions available to map yet.',
+              text: 'No ${T.v.l(T.v.shifts)} yet',
             )
           else
             Column(
               children:
-                  metrics.topSessionLoads.map((entry) {
+                  metrics.topSessionLoads.asMap().entries.map((e) {
+                    final entry = e.value;
                     final progress =
                         maxCount == 0 ? 0.0 : entry.count / maxCount;
                     return Padding(
-                      padding: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.only(bottom: 12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
                             children: [
                               Expanded(
                                 child: Text(
                                   _sessionLabel(entry.session),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14.5,
+                                    color: scheme.onSurface,
                                   ),
                                 ),
                               ),
                               const SizedBox(width: 12),
-                              Text(
-                                '${entry.count} student${entry.count == 1 ? '' : 's'}',
-                                style: TextStyle(
-                                  color: scheme.onSurfaceVariant,
-                                  fontWeight: FontWeight.w600,
+                              Text.rich(
+                                TextSpan(
+                                  children: [
+                                    TextSpan(
+                                      text: '${entry.count}',
+                                      style: _num(13.5),
+                                    ),
+                                    TextSpan(
+                                      text:
+                                          ' ${T.v.l(entry.count == 1 ? T.v.member : T.v.members)}',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: zMeta(context),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ],
                           ),
                           const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(999),
-                            child: LinearProgressIndicator(
-                              value: progress,
-                              minHeight: 10,
-                              backgroundColor: scheme.surfaceContainerHigh,
-                              valueColor: AlwaysStoppedAnimation<Color>(
-                                metrics.hasSessionMappings
-                                    ? scheme.primary
-                                    : scheme.secondary,
-                              ),
-                            ),
-                          ),
+                          bar(progress, scheme.onSurface),
                           const SizedBox(height: 6),
                           Text(
                             _sessionMeta(entry.session),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              color: scheme.onSurfaceVariant,
+                              color: zMeta(context),
                               fontSize: 12,
                             ),
                           ),
@@ -1495,53 +1325,68 @@ class _ReportsViewState extends State<ReportsView> {
                   }).toList(),
             ),
           if (metrics.schoolFlows.isNotEmpty) ...[
-            Divider(height: 28, color: scheme.outlineVariant.withOpacity(0.45)),
-            Text(
-              'School reach',
-              style: Theme.of(
-                context,
-              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+            Divider(height: 24, color: scheme.outlineVariant),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'By ${T.v.l(T.v.org)}',
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.2,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                ZCount(metrics.schoolFlows.length),
+                const SizedBox(width: 10),
+                Text(
+                  T.v.shifts,
+                  style: TextStyle(fontSize: 12.5, color: zMeta(context)),
+                ),
+              ],
             ),
-            SizedBox(height: context.spacingSm),
-            ...metrics.schoolFlows.map((entry) {
+            const SizedBox(height: 14),
+            ...metrics.schoolFlows.asMap().entries.map((e) {
+              final entry = e.value;
               final topSchoolCount = metrics.schoolFlows.first.count;
               return Padding(
-                padding: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.only(bottom: 10),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
                       children: [
                         Expanded(
                           child: Text(
                             entry.label,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
                           ),
                         ),
-                        Text(
-                          '${entry.count}',
-                          style: TextStyle(
-                            color: scheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w700,
+                        const SizedBox(width: 12),
+                        SizedBox(
+                          width: 44,
+                          child: Text(
+                            '${entry.count}',
+                            textAlign: TextAlign.right,
+                            style: _num(15),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 6),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(999),
-                      child: LinearProgressIndicator(
-                        value:
-                            topSchoolCount == 0
-                                ? 0.0
-                                : entry.count / topSchoolCount,
-                        minHeight: 8,
-                        backgroundColor: scheme.surfaceContainerHigh,
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          scheme.secondary,
-                        ),
-                      ),
+                    const SizedBox(height: 8),
+                    bar(
+                      topSchoolCount == 0 ? 0.0 : entry.count / topSchoolCount,
+                      scheme.onSurface,
                     ),
                   ],
                 ),
@@ -1562,8 +1407,7 @@ class _ReportsViewState extends State<ReportsView> {
             : metrics.attendanceTimeline;
 
     return _buildReportCard(
-      title: 'Weekly Heatmap',
-      subtitle: 'A quick read on which days felt healthy, late, or quiet.',
+      title: 'Heatmap',
       child: LayoutBuilder(
         builder: (context, constraints) {
           final columns =
@@ -1571,8 +1415,8 @@ class _ReportsViewState extends State<ReportsView> {
                   ? 7
                   : constraints.maxWidth >= 420
                   ? 4
-                  : 2;
-          final gap = 10.0;
+                  : 3;
+          const gap = 8.0;
           final tileWidth =
               (constraints.maxWidth - (gap * (columns - 1))) / columns;
 
@@ -1593,321 +1437,101 @@ class _ReportsViewState extends State<ReportsView> {
   }
 
   Widget _buildRecentSessionsCard(_ReportMetrics metrics) {
+    final scheme = Theme.of(context).colorScheme;
     return _buildReportCard(
-      title: 'Recent Session Runway',
-      subtitle:
-          'The freshest session windows and whether they are still active.',
+      title: 'Recent ${T.v.l(T.v.shifts)}',
+      padChild: false,
       child:
           metrics.recentSessions.isEmpty
-              ? _buildEmptyChartPlaceholder(
-                icon: Icons.event_note_outlined,
-                text: 'Create a session to start building reports.',
+              ? Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: _buildEmptyChartPlaceholder(
+                  icon: Icons.event_note_outlined,
+                  text: 'No ${T.v.l(T.v.shifts)} yet',
+                ),
               )
               : Column(
-                children:
-                    metrics.recentSessions.map((session) {
-                      final scheme = Theme.of(context).colorScheme;
-                      final isToday = _isSameDay(session.date, DateTime.now());
-                      final statusColor =
-                          session.isActive
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 14),
-                        child: Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: scheme.surfaceContainerLow,
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(
-                              color: scheme.outlineVariant.withOpacity(0.45),
-                            ),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Container(
-                                width: 42,
-                                height: 42,
-                                decoration: BoxDecoration(
-                                  color: statusColor.withOpacity(0.12),
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: Icon(
-                                  session.isActive
-                                      ? Icons.play_circle_fill_rounded
-                                      : Icons.pause_circle_filled_rounded,
-                                  color: statusColor,
-                                ),
-                              ),
-                              SizedBox(width: context.spacingSm),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            _sessionLabel(session),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: statusColor.withOpacity(
-                                              0.12,
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              999,
-                                            ),
-                                          ),
-                                          child: Text(
-                                            session.isActive
-                                                ? 'ACTIVE'
-                                                : 'ENDED',
-                                            style: TextStyle(
-                                              color: statusColor,
-                                              fontWeight: FontWeight.w800,
-                                              fontSize: 11,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      _sessionMeta(session),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: scheme.onSurfaceVariant,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Wrap(
-                                      spacing: 8,
-                                      runSpacing: 8,
-                                      children: [
-                                        _buildTag(
-                                          isToday
-                                              ? 'Today'
-                                              : DateFormat(
-                                                'EEE, MMM d',
-                                              ).format(session.date),
-                                        ),
-                                        if (session.startTime != null ||
-                                            session.endTime != null)
-                                          _buildTag(
-                                            [
-                                              session.startTime ?? '--',
-                                              session.endTime ?? '--',
-                                            ].join(' - '),
-                                          ),
-                                        if (session.teacherName != null &&
-                                            session.teacherName!
-                                                .trim()
-                                                .isNotEmpty)
-                                          _buildTag(session.teacherName!),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }).toList(),
+                children: [
+                  for (var i = 0; i < metrics.recentSessions.length; i++) ...[
+                    Divider(height: 1, color: scheme.outlineVariant),
+                    _buildRecentSessionRow(metrics.recentSessions[i]),
+                  ],
+                ],
               ),
+    );
+  }
+
+  Widget _buildRecentSessionRow(Session session) {
+    return ZListRow(
+      leading: ZDateBox(session.date),
+      title: _sessionLabel(session),
+      subtitle: _sessionMeta(session, withDate: false),
+      trailing: ZTag(
+        session.isActive ? 'Active' : 'Ended',
+        tone: session.isActive ? ZTone.good : ZTone.neutral,
+      ),
     );
   }
 
   Widget _buildReportCard({
     required String title,
-    required String subtitle,
     required Widget child,
-    String? footer,
+    String? meta,
+    bool padChild = true,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: EdgeInsets.all(context.isMobile ? 16 : 20),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: scheme.outlineVariant.withOpacity(0.7)),
-        boxShadow: [
-          BoxShadow(
-            color: scheme.shadow.withOpacity(0.08),
-            blurRadius: 18,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
+    final pad = context.isMobile ? 14.0 : 16.0;
+    return ZCard(
+      padding: EdgeInsets.zero,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            title,
-            style: Theme.of(
-              context,
-            ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            subtitle,
-            style: TextStyle(color: scheme.onSurfaceVariant, height: 1.35),
-          ),
-          SizedBox(height: context.spacingSm),
-          child,
-          if (footer != null) ...[
-            SizedBox(height: context.spacingSm),
-            Text(
-              footer,
-              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHeroSparkline(List<_DailyAttendancePoint> points) {
-    final scheme = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: 58,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children:
-            points.map((point) {
-              final height =
-                  point.total == 0
-                      ? 10.0
-                      : 10 + ((point.attendanceRate / 100) * 42);
-              return Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 3),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 250),
-                        height: height,
-                        decoration: BoxDecoration(
-                          color: Colors.white.withOpacity(
-                            point.total == 0 ? 0.20 : 0.72,
-                          ),
-                          borderRadius: BorderRadius.circular(999),
+          Padding(
+            padding: EdgeInsets.fromLTRB(pad, pad, pad, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.3,
+                          color: scheme.onSurface,
                         ),
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        DateFormat('E').format(point.date).substring(0, 1),
-                        style: TextStyle(
-                          color: scheme.onPrimary.withOpacity(0.80),
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
+                    ),
+                    if (meta != null) ...[
+                      const SizedBox(width: 12),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          meta,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: zMeta(context),
+                          ),
                         ),
                       ),
                     ],
-                  ),
+                  ],
                 ),
-              );
-            }).toList(),
-      ),
-    );
-  }
-
-  Widget _buildRangeChip(_ReportRange range) {
-    final scheme = Theme.of(context).colorScheme;
-    final selected = _selectedRange == range;
-    return InkWell(
-      borderRadius: BorderRadius.circular(999),
-      onTap: () {
-        if (_selectedRange == range) return;
-        setState(() => _selectedRange = range);
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color:
-              selected
-                  ? Colors.white.withOpacity(0.22)
-                  : Colors.white.withOpacity(0.10),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: Colors.white.withOpacity(selected ? 0.34 : 0.20),
-          ),
-        ),
-        child: Text(
-          range.label,
-          style: TextStyle(
-            color: scheme.onPrimary,
-            fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeroStat({
-    required IconData icon,
-    required String label,
-    required String value,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      constraints: const BoxConstraints(minWidth: 150),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.14),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withOpacity(0.22)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.16),
-              borderRadius: BorderRadius.circular(12),
+              ],
             ),
-            child: Icon(icon, color: scheme.onPrimary),
           ),
-          const SizedBox(width: 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                value,
-                style: TextStyle(
-                  color: scheme.onPrimary,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 16,
-                ),
-              ),
-              Text(
-                label,
-                style: TextStyle(
-                  color: scheme.onPrimary.withOpacity(0.82),
-                  fontSize: 12,
-                ),
-              ),
-            ],
-          ),
+          if (padChild)
+            Padding(
+              padding: EdgeInsets.fromLTRB(pad, 4, pad, pad),
+              child: child,
+            )
+          else
+            child,
         ],
       ),
     );
@@ -1918,37 +1542,52 @@ class _ReportsViewState extends State<ReportsView> {
     required int count,
     required int total,
     required Color color,
+    bool last = false,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final percentage = total == 0 ? 0.0 : (count / total) * 100;
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: scheme.outlineVariant.withOpacity(0.45)),
+        border:
+            last
+                ? null
+                : Border(bottom: BorderSide(color: scheme.outlineVariant)),
       ),
       child: Row(
         children: [
           Container(
             width: 12,
             height: 12,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(3),
+            ),
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
               label,
-              style: const TextStyle(fontWeight: FontWeight.w700),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontWeight: FontWeight.w500,
+                fontSize: 14,
+                color: scheme.onSurface,
+              ),
             ),
           ),
-          Text('$count', style: const TextStyle(fontWeight: FontWeight.w800)),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
           Text(
-            '${percentage.toStringAsFixed(0)}%',
-            style: TextStyle(
-              color: scheme.onSurfaceVariant,
-              fontWeight: FontWeight.w700,
+            '$count',
+            style: AppTheme.mono(fontSize: 12.5, color: zMeta(context)),
+          ),
+          SizedBox(
+            width: 52,
+            child: Text(
+              '${percentage.toStringAsFixed(0)}%',
+              textAlign: TextAlign.right,
+              style: _num(14),
             ),
           ),
         ],
@@ -1956,136 +1595,137 @@ class _ReportsViewState extends State<ReportsView> {
     );
   }
 
-  Widget _buildLineLegend({required Color color, required String label}) {
+  Widget _buildLineLegend({
+    required Color color,
+    required String label,
+    bool dashed = false,
+  }) {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Container(
-          width: 14,
-          height: 14,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(999),
+        if (dashed)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < 2; i++) ...[
+                if (i > 0) const SizedBox(width: 2),
+                Container(
+                  width: 5,
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ],
+            ],
+          )
+        else
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(3),
+            ),
           ),
+        const SizedBox(width: 7),
+        Text(
+          label,
+          style: TextStyle(fontSize: 12.5, color: zMeta(context)),
         ),
-        const SizedBox(width: 8),
-        Text(label),
       ],
     );
   }
 
   Widget _buildMiniMetric({required String label, required String value}) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            value,
-            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-          ),
-        ],
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(value, style: _num(20)),
+        const SizedBox(height: 4),
+        Text(label, style: TextStyle(color: zMeta(context), fontSize: 12.5)),
+      ],
     );
   }
 
   Widget _buildHeatTile(_DailyAttendancePoint point) {
     final scheme = Theme.of(context).colorScheme;
-    final intensity = (point.attendanceRate / 100).clamp(0.0, 1.0).toDouble();
+    final empty = point.total == 0;
+    final intensity =
+        empty ? 0.0 : (point.attendanceRate / 100).clamp(0.0, 1.0).toDouble();
+    // One hue: higher attendance = darker ink (orange stays for late/absent).
     final tileColor =
-        Color.lerp(
-          scheme.surfaceContainerLow,
-          scheme.primary.withOpacity(0.75),
-          intensity,
-        ) ??
-        scheme.surfaceContainerLow;
-    final textColor = intensity > 0.55 ? scheme.onPrimary : scheme.onSurface;
+        empty
+            ? scheme.surfaceContainer
+            : Color.lerp(scheme.surfaceContainer, scheme.onSurface, intensity) ??
+                scheme.surfaceContainer;
+    final onFill = intensity > 0.55;
+    final textColor = onFill ? scheme.surface : scheme.onSurface;
+    final subColor =
+        onFill ? scheme.surface.withValues(alpha: 0.8) : zMeta(context);
 
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(11, 10, 11, 11),
       decoration: BoxDecoration(
         color: tileColor,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: scheme.outlineVariant.withOpacity(0.35)),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            DateFormat('EEE').format(point.date),
-            style: TextStyle(color: textColor, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            DateFormat('MMM d').format(point.date),
-            style: TextStyle(color: textColor.withOpacity(0.82), fontSize: 12),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            '${point.attendanceRate.toStringAsFixed(0)}%',
+            DateFormat('EEE d MMM').format(point.date),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              color: textColor,
-              fontWeight: FontWeight.w900,
-              fontSize: 18,
+              color: subColor,
+              fontWeight: FontWeight.w500,
+              fontSize: 11.5,
             ),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              empty ? '—' : '${point.attendanceRate.toStringAsFixed(0)}%',
+              style: _num(19, color: textColor),
+            ),
+          ),
+          const SizedBox(height: 2),
           Text(
-            point.total == 0
-                ? 'No logs'
-                : '${point.total} record${point.total == 1 ? '' : 's'}',
-            style: TextStyle(color: textColor.withOpacity(0.82), fontSize: 12),
+            empty ? 'No logs' : '${point.total} logs',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: AppTheme.mono(fontSize: 11, color: subColor),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildTag(String label) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: scheme.onSurfaceVariant,
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-        ),
       ),
     );
   }
 
   Widget _buildSoftWarning(String message) {
     final scheme = Theme.of(context).colorScheme;
+    final t = ZToneColors.of(context, ZTone.warn);
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: scheme.secondary.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: scheme.secondary.withOpacity(0.25)),
+        color: t.bg,
+        borderRadius: BorderRadius.circular(14),
       ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.info_outline_rounded, color: scheme.secondary),
+          Icon(Icons.warning_amber_rounded, color: t.fg, size: 18),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(message, style: TextStyle(color: scheme.onSurface)),
+            child: Text(
+              message,
+              style: TextStyle(color: scheme.onSurface, fontSize: 13.5),
+            ),
           ),
         ],
       ),
@@ -2099,19 +1739,21 @@ class _ReportsViewState extends State<ReportsView> {
     final scheme = Theme.of(context).colorScheme;
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(18),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: scheme.outlineVariant),
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 32, color: scheme.onSurfaceVariant),
-          const SizedBox(height: 10),
+          ZIconBox(icon, size: 38),
+          const SizedBox(height: 12),
           Text(
             text,
             textAlign: TextAlign.center,
-            style: TextStyle(color: scheme.onSurfaceVariant),
+            style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5),
           ),
         ],
       ),
@@ -2127,18 +1769,18 @@ class _ReportsViewState extends State<ReportsView> {
     }
     if (session.id != null && session.id!.isNotEmpty) {
       final end = math.min(6, session.id!.length);
-      return 'Session ${session.id!.substring(0, end).toUpperCase()}';
+      return '${T.v.shift} ${session.id!.substring(0, end).toUpperCase()}';
     }
-    return 'Session';
+    return T.v.shift;
   }
 
-  String _sessionMeta(Session session) {
+  String _sessionMeta(Session session, {bool withDate = true}) {
     final parts = <String>[
-      DateFormat('EEE, MMM d').format(session.date),
-      if (session.teacherName != null && session.teacherName!.trim().isNotEmpty)
-        'Teacher: ${session.teacherName}',
+      if (withDate) DateFormat('EEE, MMM d').format(session.date),
       if (session.startTime != null || session.endTime != null)
-        '${session.startTime ?? '--'} - ${session.endTime ?? '--'}',
+        '${session.startTime ?? '--'}–${session.endTime ?? '--'}',
+      if (session.teacherName != null && session.teacherName!.trim().isNotEmpty)
+        session.teacherName!.trim(),
     ];
     return parts.join(' · ');
   }
@@ -2152,9 +1794,9 @@ class _ReportsViewState extends State<ReportsView> {
 }
 
 enum _ReportRange {
-  sevenDays(7, '7 Days'),
-  thirtyDays(30, '30 Days'),
-  ninetyDays(90, '90 Days');
+  sevenDays(7, '7 days'),
+  thirtyDays(30, '30 days'),
+  ninetyDays(90, '90 days');
 
   const _ReportRange(this.days, this.label);
 
@@ -2323,22 +1965,4 @@ class _SchoolSessionPoint {
 
   final String label;
   final int count;
-}
-
-class _GlowCircle extends StatelessWidget {
-  const _GlowCircle({required this.color, required this.size});
-
-  final Color color;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-      ),
-    );
-  }
 }

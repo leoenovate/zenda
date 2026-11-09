@@ -1,0 +1,21 @@
+// Zenda web app on Cloudflare Workers static assets.
+// Deploy with scripts/release.ps1 (it stamps the build and writes
+// build/web/zenda-version.json, the manifest the app polls for updates).
+{
+  "name": "zenda-app",
+  "compatibility_date": "2025-10-01",
+  "account_id": "ff85691539cd946dc9cd644cbb7afe84",
+  "assets": {
+    "directory": "./build/web",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [{ "pattern": "app.shaka.rw", "custom_domain": true }],
+  "env": {
+    // Test environment: https://zenda-app-staging.<account>.workers.dev
+    "staging": {
+      "name": "zenda-app-staging",
+      "routes": [],
+      "workers_dev": true
+    }
+  }
+}

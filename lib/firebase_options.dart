@@ -35,11 +35,11 @@ class DefaultFirebaseOptions {
   );
 
   static const FirebaseOptions android = FirebaseOptions(
-    apiKey: 'AIzaSyCSPqAFTnwCUkLUgMgYxnKWd6p5wRsv4Lg',
-    appId: '1:704481190555:android:34a2d2515f542995a55c3e',
+    apiKey: 'AIzaSyA7264ic5buEW2go2BwW4ou_BMNh3vDwM0',
+    appId: '1:704481190555:android:56321f1a21beb45aa55c3e',
     messagingSenderId: '704481190555',
     projectId: 'enovate-zenda',
-    storageBucket: 'enovate-zenda.appspot.com',
+    storageBucket: 'enovate-zenda.firebasestorage.app',
   );
   
   static const FirebaseOptions ios = FirebaseOptions(

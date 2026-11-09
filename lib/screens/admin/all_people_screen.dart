@@ -14,20 +14,40 @@ import '../../models/worker.dart';
 import '../../services/device_enrollment_lookup_service.dart';
 import '../../services/firebase_service.dart';
 import '../../services/role_constants.dart';
-import '../../utils/responsive_builder.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
 import '../../widgets/admin/enrollment_participant.dart';
 import '../../widgets/admin/person_device_enroll_dialog.dart';
 import '../../widgets/admin/student_attendance_dialog.dart';
 import '../../widgets/admin/student_fingerprint_dialog.dart';
+import 'admins_screen.dart';
 import 'custom_roles_screen.dart';
+import 'parents_screen.dart';
+import 'students_screen.dart';
+import 'teachers_screen.dart';
+import 'workers_screen.dart';
 
 const String _kindStudent = 'student';
 const String _kindParent = 'parent';
 
-/// Unified roster of every person in the school with Enroll and View
-/// attendance actions on each row.
+/// Kind filter values (chip order). `admins` covers admin + staff accounts.
+const List<String> _kindFilters = [
+  'all',
+  _kindStudent,
+  AuthRoles.kindTeacher,
+  AuthRoles.kindWorker,
+  'admins',
+  _kindParent,
+];
+
+/// The one-stop People page: everyone in the organisation in one list.
+///
+/// Click budget from the open page: Add = 1 (header button follows the
+/// selected kind chip; other kinds via ▾), edit = 1 (tap the row),
+/// delete = 2 + confirm (⋮ → Delete), enroll fingerprint = 2 (Enroll → tap a
+/// device; 1 when there is a single device), attendance = 2 (⋮ → Attendance).
 class AllPeopleScreen extends StatefulWidget {
   final List<School> schools;
   final VoidCallback? onDataChanged;
@@ -46,7 +66,15 @@ class _SchoolPerson {
   final String kind;
   final String id;
   final String name;
-  final String? subtitle;
+
+  /// Meta line parts after the kind word (custom role, speciality…).
+  final List<String> meta;
+
+  /// ID shown in mono at the end of the meta line.
+  final String? code;
+
+  /// Extra text matched by search only (phones, emails).
+  final String search;
   final List<String?> cardCandidates;
   final Student? student;
   final Teacher? teacher;
@@ -58,7 +86,9 @@ class _SchoolPerson {
     required this.kind,
     required this.id,
     required this.name,
-    this.subtitle,
+    this.meta = const [],
+    this.code,
+    this.search = '',
     this.cardCandidates = const [],
     this.student,
     this.teacher,
@@ -78,12 +108,19 @@ class _SchoolPerson {
   bool get canEnroll => canEnrollOnDevice || canEnrollFingerprint;
 
   bool get canViewAttendance => kind == _kindStudent || kind == _kindParent;
+
+  bool get isInactive =>
+      (teacher != null && !teacher!.isActive) ||
+      (worker != null && !worker!.isActive) ||
+      (user != null && !user!.isActive) ||
+      (parent != null && !parent!.isActive);
 }
 
 class _AllPeopleScreenState extends State<AllPeopleScreen> {
   bool _isLoading = true;
   List<_SchoolPerson> _people = [];
   List<Device> _devices = [];
+  List<Role> _roles = [];
   Map<String, Set<int>> _usedSlotsByDevice = {};
   String _searchQuery = '';
   String _kindFilter = 'all';
@@ -95,8 +132,9 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _isLoading = true);
+  /// [silent] keeps the list on screen while refreshing (after an edit).
+  Future<void> _load({bool silent = false}) async {
+    // Keep current rows visible while refreshing (data is cache-first).
     try {
       final results = await Future.wait([
         FirebaseService.getStudents(),
@@ -139,6 +177,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
           roleNames: roleNames,
         );
         _devices = devices;
+        _roles = roles;
         _usedSlotsByDevice = usedSlots;
         _isLoading = false;
       });
@@ -147,7 +186,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading people: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
@@ -177,10 +216,8 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
           kind: _kindStudent,
           id: s.id!,
           name: s.name,
-          subtitle: [
-            if ((s.registrationNumber ?? '').isNotEmpty) s.registrationNumber!,
-            if ((s.fatherPhone ?? '').isNotEmpty) s.fatherPhone!,
-          ].join(' · '),
+          code: s.registrationNumber,
+          search: [s.fatherPhone, s.motherPhone].whereType<String>().join(' '),
           student: s,
         ),
       );
@@ -194,11 +231,12 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
           kind: AuthRoles.kindTeacher,
           id: t.id!,
           name: t.name,
-          subtitle: [
-            if ((t.subject ?? '').isNotEmpty) t.subject!,
+          meta: [
             if (roleName != null) roleName,
-            if ((t.phone ?? '').isNotEmpty) t.phone!,
-          ].where((x) => x.isNotEmpty).join(' · '),
+            if ((t.subject ?? '').isNotEmpty) t.subject!,
+          ],
+          code: t.employeeId,
+          search: [t.phone, t.email].whereType<String>().join(' '),
           cardCandidates: [t.employeeId, t.id],
           teacher: t,
         ),
@@ -207,16 +245,16 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
 
     for (final w in workers) {
       if (w.id == null) continue;
-      final roleName = w.roleId != null ? roleNames[w.roleId!] : null;
+      final roleName =
+          (w.roleId != null ? roleNames[w.roleId!] : null) ?? w.legacyRoleName;
       out.add(
         _SchoolPerson(
           kind: AuthRoles.kindWorker,
           id: w.id!,
           name: w.name,
-          subtitle: [
-            if (roleName != null) roleName,
-            if ((w.phone ?? '').isNotEmpty) w.phone!,
-          ].where((x) => x.isNotEmpty).join(' · '),
+          meta: [if ((roleName ?? '').isNotEmpty) roleName!],
+          code: w.employeeId,
+          search: [w.phone, w.email].whereType<String>().join(' '),
           cardCandidates: [w.employeeId, w.id],
           worker: w,
         ),
@@ -239,11 +277,8 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
           kind: kind,
           id: u.id!,
           name: displayName,
-          subtitle: [
-            if (roleName != null) roleName,
-            u.email,
-            if ((u.phone ?? '').isNotEmpty) u.phone!,
-          ].where((x) => x.isNotEmpty).join(' · '),
+          meta: [roleName ?? u.email],
+          search: [u.email, u.phone].whereType<String>().join(' '),
           cardCandidates: [u.id],
           user: u,
         ),
@@ -252,6 +287,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
 
     for (final p in parents) {
       if (p.id == null) continue;
+      final relation = (p.relationship ?? '').trim();
       out.add(
         _SchoolPerson(
           kind: _kindParent,
@@ -259,11 +295,12 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
           name: (p.name != null && p.name!.trim().isNotEmpty)
               ? p.name!.trim()
               : p.phone,
-          subtitle: [
-            if ((p.relationship ?? '').isNotEmpty) p.relationship!,
-            p.phone,
-            if ((p.email ?? '').isNotEmpty) p.email!,
-          ].where((x) => x.isNotEmpty).join(' · '),
+          meta: [
+            if (relation.isNotEmpty)
+              relation[0].toUpperCase() + relation.substring(1),
+          ],
+          code: p.phone,
+          search: p.email ?? '',
           parent: p,
         ),
       );
@@ -291,17 +328,18 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
   }
 
   String _kindLabel(String kind) {
+    final v = T.v;
     switch (kind) {
       case _kindStudent:
-        return 'Student';
+        return v.member;
       case _kindParent:
-        return 'Parent';
+        return v.contact;
       case AuthRoles.kindTeacher:
-        return 'Teacher';
+        return v.lead;
       case AuthRoles.kindWorker:
-        return 'Worker';
+        return v.worker;
       case AuthRoles.kindAdmin:
-        return 'Admin';
+        return v.admin;
       case AuthRoles.kindStaff:
         return 'Staff';
       default:
@@ -312,11 +350,11 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
   IconData _kindIcon(String kind) {
     switch (kind) {
       case _kindStudent:
-        return Icons.school_outlined;
+        return Icons.person_outline_rounded;
       case _kindParent:
-        return Icons.family_restroom_outlined;
+        return Icons.contact_phone_outlined;
       case AuthRoles.kindTeacher:
-        return Icons.person_outlined;
+        return Icons.supervisor_account_outlined;
       case AuthRoles.kindWorker:
         return Icons.engineering_outlined;
       case AuthRoles.kindAdmin:
@@ -328,22 +366,43 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     }
   }
 
+  String _filterLabel(String filter) {
+    final v = T.v;
+    switch (filter) {
+      case _kindStudent:
+        return v.members;
+      case AuthRoles.kindTeacher:
+        return v.leads;
+      case AuthRoles.kindWorker:
+        return v.workers;
+      case 'admins':
+        return v.admins;
+      case _kindParent:
+        return v.contacts;
+      default:
+        return 'Everyone';
+    }
+  }
+
+  bool _matchesKind(_SchoolPerson p, String filter) {
+    if (filter == 'all') return true;
+    if (filter == 'admins') {
+      return p.kind == AuthRoles.kindAdmin || p.kind == AuthRoles.kindStaff;
+    }
+    return p.kind == filter;
+  }
+
   List<_SchoolPerson> get _filtered {
     return _people.where((p) {
-      if (_kindFilter != 'all') {
-        if (_kindFilter == 'admins') {
-          if (p.kind != AuthRoles.kindAdmin && p.kind != AuthRoles.kindStaff) {
-            return false;
-          }
-        } else if (p.kind != _kindFilter) {
-          return false;
-        }
-      }
+      if (!_matchesKind(p, _kindFilter)) return false;
       if (_searchQuery.isNotEmpty) {
         final q = _searchQuery.toLowerCase();
         final match =
             p.name.toLowerCase().contains(q) ||
-            (p.subtitle ?? '').toLowerCase().contains(q);
+            p.meta.any((m) => m.toLowerCase().contains(q)) ||
+            (p.code ?? '').toLowerCase().contains(q) ||
+            _kindLabel(p.kind).toLowerCase().contains(q) ||
+            p.search.toLowerCase().contains(q);
         if (!match) return false;
       }
       return true;
@@ -358,11 +417,11 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
       MaterialPageRoute(
         builder:
             (routeCtx) => Scaffold(
-              appBar: AppBar(title: const Text('Roles')),
+              appBar: AppBar(title: const Text('Custom roles')),
               body: CustomRolesScreen(
                 schools: widget.schools,
                 onDataChanged: () {
-                  _load();
+                  _load(silent: true);
                   widget.onDataChanged?.call();
                 },
                 showSchoolFilter: false,
@@ -372,13 +431,133 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     );
   }
 
+  // ------------------------------------------------------------------
+  // Add / edit / delete — reuse each kind's own form dialog.
+  // ------------------------------------------------------------------
+
+  /// Kinds that can be created from this page (staff accounts are created
+  /// from a custom role's "Create new").
+  static const List<String> _addableKinds = [
+    _kindStudent,
+    AuthRoles.kindTeacher,
+    AuthRoles.kindWorker,
+    AuthRoles.kindAdmin,
+    _kindParent,
+  ];
+
+  /// Kind created by the header's primary button: follows the selected
+  /// chip, members by default.
+  String get _primaryAddKind {
+    switch (_kindFilter) {
+      case 'all':
+        return _kindStudent;
+      case 'admins':
+        return AuthRoles.kindAdmin;
+      default:
+        return _kindFilter;
+    }
+  }
+
+  Future<void> _afterChange(bool changed) async {
+    if (!changed || !mounted) return;
+    await _load(silent: true);
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _add(String kind) async {
+    final bool saved;
+    switch (kind) {
+      case _kindStudent:
+        saved = await showAddStudentDialog(context);
+      case AuthRoles.kindTeacher:
+        saved = await showTeacherFormDialog(
+          context,
+          schools: widget.schools,
+          roles: _roles,
+        );
+      case AuthRoles.kindWorker:
+        saved = await showWorkerFormDialog(
+          context,
+          schools: widget.schools,
+          roles: _roles,
+        );
+      case AuthRoles.kindAdmin:
+        saved = await showAdminFormDialog(
+          context,
+          schools: widget.schools,
+          roles: _roles,
+        );
+      case _kindParent:
+        saved = await showParentFormDialog(context, schools: widget.schools);
+      default:
+        return;
+    }
+    await _afterChange(saved);
+  }
+
+  Future<void> _edit(_SchoolPerson p) async {
+    var saved = false;
+    if (p.student != null) {
+      saved = await showEditStudentDialog(context, p.student!);
+    } else if (p.teacher != null) {
+      saved = await showTeacherFormDialog(
+        context,
+        teacher: p.teacher,
+        schools: widget.schools,
+        roles: _roles,
+      );
+    } else if (p.worker != null) {
+      saved = await showWorkerFormDialog(
+        context,
+        worker: p.worker,
+        schools: widget.schools,
+        roles: _roles,
+      );
+    } else if (p.user != null) {
+      saved = await showAdminFormDialog(
+        context,
+        admin: p.user,
+        schools: widget.schools,
+        roles: _roles,
+      );
+    } else if (p.parent != null) {
+      saved = await showParentFormDialog(
+        context,
+        parent: p.parent,
+        schools: widget.schools,
+      );
+    }
+    await _afterChange(saved);
+  }
+
+  /// Delete (or, for sign-in accounts, deactivate / reactivate) after a
+  /// confirm dialog.
+  Future<void> _remove(_SchoolPerson p) async {
+    var done = false;
+    if (p.student != null) {
+      done = await confirmDeleteStudent(context, p.student!);
+    } else if (p.teacher != null) {
+      done = await confirmDeleteTeacher(context, p.teacher!);
+    } else if (p.worker != null) {
+      done = await confirmDeleteWorker(context, p.worker!);
+    } else if (p.user != null) {
+      done = await confirmToggleAdminActive(context, p.user!);
+    } else if (p.parent != null) {
+      done = await confirmDeleteParent(context, p.parent!);
+    }
+    await _afterChange(done);
+  }
+
+  // ------------------------------------------------------------------
+  // Enroll / attendance
+  // ------------------------------------------------------------------
+
   Future<void> _enroll(_SchoolPerson person) async {
+    final v = T.v;
     if (person.kind == _kindParent) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Fingerprint enrollment is available for students and school staff only.',
-          ),
+        SnackBar(
+          content: Text('Not for ${v.l(v.contacts)}'),
         ),
       );
       return;
@@ -392,7 +571,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
         student: person.student!,
       );
       if (saved) {
-        await _load();
+        await _load(silent: true);
         widget.onDataChanged?.call();
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
@@ -412,24 +591,36 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     }
     if (participant == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('This person is inactive or missing an ID')),
+        const SnackBar(content: Text('Inactive or missing ID')),
       );
       return;
     }
+
+    // The rows may come from the cache; take used slots from the server's
+    // exact list so a free slot is never someone else's fingerprint.
+    var usedSlots = _usedSlotsByDevice;
+    try {
+      final fresh = await FirebaseService.getDeviceEnrollments(fresh: true);
+      usedSlots = <String, Set<int>>{};
+      for (final e in fresh) {
+        usedSlots.putIfAbsent(e.deviceId, () => {}).add(e.slotId);
+      }
+    } catch (_) {}
+    if (!mounted) return;
 
     final result = await showPersonDeviceEnrollDialog(
       context: context,
       participant: participant,
       devices: _devices,
       schoolId: _schoolId,
-      usedSlotsByDevice: _usedSlotsByDevice,
+      usedSlotsByDevice: usedSlots,
     );
     if (result != null) {
-      await _load();
+      await _load(silent: true);
       widget.onDataChanged?.call();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${person.name} enrolled successfully')),
+        SnackBar(content: Text('${person.name} enrolled')),
       );
     }
   }
@@ -444,6 +635,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
   }
 
   Future<void> _viewAttendance(_SchoolPerson person) async {
+    final v = T.v;
     if (person.kind == _kindStudent && person.student != null) {
       await showStudentAttendanceDialog(context, person.student!);
       return;
@@ -454,7 +646,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
       if (linked.isEmpty) {
         await _showAttendanceUnavailableDialog(
           person.name,
-          'No linked students with attendance records were found for this parent.',
+          'No linked ${v.l(v.members)}.',
         );
         return;
       }
@@ -467,7 +659,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
         builder: (dialogCtx) {
           final colorScheme = Theme.of(dialogCtx).colorScheme;
           return AlertDialog(
-            title: Text('${person.name} – linked students'),
+            title: Text(person.name),
             content: SizedBox(
               width: 360,
               child: ListView.separated(
@@ -481,6 +673,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
                 itemBuilder: (_, i) {
                   final student = linked[i];
                   return ListTile(
+                    leading: ZAvatar(student.name, size: 32),
                     title: Text(student.name),
                     subtitle: Text(student.registrationNumber ?? '—'),
                     onTap: () => Navigator.pop(dialogCtx, student),
@@ -505,7 +698,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
 
     await _showAttendanceUnavailableDialog(
       person.name,
-      'Attendance history is recorded for students only.',
+      '${v.members} only.',
     );
   }
 
@@ -518,7 +711,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
       context: context,
       builder:
           (dialogCtx) => AlertDialog(
-            title: Text('$personName – Attendance'),
+            title: Text(personName),
             content: Text(
               message,
               style: TextStyle(color: colorScheme.onSurfaceVariant),
@@ -533,211 +726,238 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     );
   }
 
+  // ------------------------------------------------------------------
+  // Build
+  // ------------------------------------------------------------------
+
+  bool _isEnrolled(_SchoolPerson p) =>
+      (p.kind == _kindStudent && p.student?.fingerprintData != null) ||
+      (p.cardCandidates.isNotEmpty &&
+          _enrollments.findEnrollments(p.cardCandidates).isNotEmpty);
+
+  void _clearFilters() => setState(() {
+    _searchQuery = '';
+    _kindFilter = 'all';
+  });
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
+    final v = T.v;
     final filtered = _filtered;
-    final colorScheme = Theme.of(context).colorScheme;
-    final isMobile = context.isMobile;
+    final compact = zIsCompact(context);
+    final total = _people.length;
+    // One count line for the rows on screen: who still needs a fingerprint.
+    final enrollable =
+        filtered.where((p) => p.canEnroll && !p.isInactive).toList();
+    final enrolled = enrollable.where(_isEnrolled).length;
+    final toEnroll = enrollable.length - enrolled;
+    final selectedFilter = _kindFilters.indexOf(_kindFilter);
 
     return AdminListScaffold(
-      title: 'People',
-      subtitle: 'Everyone in your school — enroll fingerprints and view attendance',
-      searchHint: 'Search by name, phone, or registration...',
+      title: total == 1 ? '1 person' : '$total ${v.l(v.people)}',
+      searchHint: 'Search name or ID',
       searchQuery: _searchQuery,
-      onSearchChanged: (v) => setState(() => _searchQuery = v),
+      onSearchChanged: (q) => setState(() => _searchQuery = q),
       schools: widget.schools,
       schoolFilter: 'all',
       onSchoolFilterChanged: (_) {},
       showSchoolFilter: false,
-      extraFilters: [
-        FilterOption(
-          value: _kindFilter,
-          items: const [
-            DropdownMenuItem(value: 'all', child: Text('All kinds')),
-            DropdownMenuItem(value: _kindStudent, child: Text('Students')),
-            DropdownMenuItem(
-              value: AuthRoles.kindTeacher,
-              child: Text('Teachers'),
+      // One split button: "+ Add <kind>" (1 tap) | ▾ for every other kind.
+      headerExtras: _buildAddSplitButton(),
+      chips: Row(
+        children: [
+          Expanded(
+            child: ZFilterChips(
+              labels: [for (final f in _kindFilters) _filterLabel(f)],
+              counts: [
+                for (final f in _kindFilters)
+                  f == 'all'
+                      ? null
+                      : _people.where((p) => _matchesKind(p, f)).length,
+              ],
+              selected: selectedFilter < 0 ? 0 : selectedFilter,
+              onSelected:
+                  (i) => setState(() => _kindFilter = _kindFilters[i]),
             ),
-            DropdownMenuItem(
-              value: AuthRoles.kindWorker,
-              child: Text('Workers'),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            onPressed: _openCustomRoles,
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
-            DropdownMenuItem(value: 'admins', child: Text('Admins')),
-            DropdownMenuItem(value: _kindParent, child: Text('Parents')),
-          ],
-          onChanged: (v) => setState(() => _kindFilter = v ?? 'all'),
-        ),
-      ],
-      headerExtras: OutlinedButton.icon(
-        onPressed: _openCustomRoles,
-        icon: const Icon(Icons.badge_outlined, size: 18),
-        label: const Text('Custom roles'),
+            child: Text(compact ? 'Roles' : 'Custom roles'),
+          ),
+        ],
       ),
+      countLine:
+          enrollable.isEmpty
+              ? null
+              : AdminCountLine([
+                (enrolled, 'enrolled'),
+                (toEnroll == 0 ? null : toEnroll, 'to enroll'),
+              ]),
       listContent:
           filtered.isEmpty
-              ? const AdminEmptyState(
-                icon: Icons.groups_outlined,
-                message: 'No people found',
-              )
-              : AdminListCard(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: filtered.length,
-                  separatorBuilder:
-                      (_, __) => Divider(
-                        height: 1,
-                        color: colorScheme.outlineVariant,
-                      ),
-                  itemBuilder: (_, i) => _buildRow(filtered[i], isMobile),
-                ),
+              ? _buildEmpty()
+              : ZListCard(
+                children: [for (final p in filtered) _buildRow(p)],
               ),
     );
   }
 
-  Widget _buildRow(_SchoolPerson person, bool isMobile) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final hits = _enrollments.findEnrollments(person.cardCandidates);
-    final enrollTooltip =
-        person.kind == _kindParent
-            ? 'Enrollment is for students and staff only'
-            : 'Enroll fingerprint';
-    final attendanceTooltip =
-        person.kind == _kindStudent
-            ? 'View attendance'
-            : person.kind == _kindParent
-            ? 'View linked student attendance'
-            : 'View attendance info';
-
-    return Padding(
-      key: ValueKey('person-${person.kind}-${person.id}'),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          CircleAvatar(
-            radius: 18,
-            backgroundColor: colorScheme.primaryContainer,
-            child: Icon(
-              _kindIcon(person.kind),
-              size: 18,
-              color: colorScheme.onPrimaryContainer,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        person.name,
-                        style: TextStyle(
-                          color: colorScheme.onSurface,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: colorScheme.secondaryContainer,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        _kindLabel(person.kind),
-                        style: TextStyle(
-                          color: colorScheme.onSecondaryContainer,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    if (hits.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      EnrolledBadge(enrollments: hits),
-                    ],
-                  ],
-                ),
-                if ((person.subtitle ?? '').isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    person.subtitle!,
-                    style: TextStyle(
-                      color: colorScheme.onSurfaceVariant,
-                      fontSize: 12,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (isMobile) ...[
-            Tooltip(
-              message: enrollTooltip,
-              child: IconButton(
-                icon: const Icon(Icons.fingerprint_outlined, size: 20),
-                style: IconButton.styleFrom(
-                  foregroundColor: colorScheme.primary,
-                ),
-                onPressed: () => _enroll(person),
-              ),
-            ),
-            Tooltip(
-              message: attendanceTooltip,
-              child: IconButton(
-                icon: const Icon(Icons.visibility_outlined, size: 20),
-                style: IconButton.styleFrom(
-                  foregroundColor: colorScheme.primary,
-                ),
-                onPressed: () => _viewAttendance(person),
-              ),
-            ),
-          ] else ...[
-            Tooltip(
-              message: enrollTooltip,
-              child: OutlinedButton.icon(
-                onPressed: () => _enroll(person),
-                icon: const Icon(Icons.fingerprint_outlined, size: 16),
-                label: const Text('Enroll'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colorScheme.primary,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Tooltip(
-              message: attendanceTooltip,
-              child: OutlinedButton.icon(
-                onPressed: () => _viewAttendance(person),
-                icon: const Icon(Icons.visibility_outlined, size: 16),
-                label: const Text('Attendance'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colorScheme.primary,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-              ),
-            ),
-          ],
-        ],
+  /// Empty states teach the next step: add someone, or clear the filters.
+  Widget _buildEmpty() {
+    final v = T.v;
+    if (_searchQuery.isEmpty) {
+      final kind = _primaryAddKind;
+      return ZEmpty(
+        icon: Icons.groups_outlined,
+        title:
+            _kindFilter == 'all'
+                ? 'No one yet'
+                : 'No ${v.l(_filterLabel(_kindFilter))} yet',
+        action: OutlinedButton.icon(
+          onPressed: () => _add(kind),
+          icon: const Icon(Icons.add, size: 18),
+          label: Text('Add ${v.l(_kindLabel(kind))}'),
+        ),
+      );
+    }
+    return ZEmpty(
+      icon: Icons.search_off_rounded,
+      title: 'No matches',
+      action: OutlinedButton(
+        onPressed: _clearFilters,
+        child: const Text('Clear filters'),
       ),
+    );
+  }
+
+  /// Primary add action as a split button: the left part adds the kind of
+  /// the selected chip (members by default) in one tap; the ▾ part lists
+  /// every kind that can be added.
+  Widget _buildAddSplitButton() {
+    const radius = Radius.circular(99);
+    const inner = Radius.circular(6);
+    final kind = _primaryAddKind;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ElevatedButton.icon(
+          onPressed: () => _add(kind),
+          icon: const Icon(Icons.add, size: 18),
+          label: Text('Add ${T.v.l(_kindLabel(kind))}'),
+          style: ElevatedButton.styleFrom(
+            shape: const RoundedRectangleBorder(
+              borderRadius: BorderRadius.horizontal(left: radius, right: inner),
+            ),
+          ),
+        ),
+        const SizedBox(width: 2),
+        MenuAnchor(
+          alignmentOffset: const Offset(0, 6),
+          menuChildren: [
+            for (final k in _addableKinds)
+              MenuItemButton(
+                leadingIcon: Icon(_kindIcon(k), size: 18),
+                onPressed: () => _add(k),
+                child: Text('Add ${T.v.l(_kindLabel(k))}'),
+              ),
+          ],
+          builder:
+              (context, controller, _) => Tooltip(
+                message: 'Add someone else',
+                child: ElevatedButton(
+                  onPressed:
+                      () =>
+                          controller.isOpen
+                              ? controller.close()
+                              : controller.open(),
+                  style: ElevatedButton.styleFrom(
+                    minimumSize: const Size(40, 42),
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.horizontal(
+                        left: inner,
+                        right: radius,
+                      ),
+                    ),
+                  ),
+                  child: const Icon(Icons.expand_more_rounded, size: 20),
+                ),
+              ),
+        ),
+      ],
+    );
+  }
+
+  /// One row: avatar · name / `kind · role · CODE` · Enrolled or Enroll
+  /// (Inactive when paused) · ⋮ (attendance, reset password, delete).
+  Widget _buildRow(_SchoolPerson person) {
+    final hits = _enrollments.findEnrollments(person.cardCandidates);
+    final enrolled = _isEnrolled(person);
+    final user = person.user;
+
+    final Widget? trailing;
+    if (person.isInactive) {
+      trailing = const ZTag('Inactive', tone: ZTone.warn);
+    } else if (person.canEnroll) {
+      trailing = EnrollTrailing(
+        enrolled: enrolled,
+        enrollments: hits,
+        onEnroll: () => _enroll(person),
+      );
+    } else {
+      trailing = null;
+    }
+
+    final removeLabel =
+        user != null ? (user.isActive ? 'Deactivate' : 'Reactivate') : 'Delete';
+    final removeIcon =
+        user != null
+            ? (user.isActive
+                ? Icons.block_rounded
+                : Icons.check_circle_outline_rounded)
+            : Icons.delete_outline_rounded;
+
+    return AdminPersonRow(
+      key: ValueKey('person-${person.kind}-${person.id}'),
+      name: person.name,
+      meta: [_kindLabel(person.kind), ...person.meta],
+      code: person.code,
+      trailing: trailing,
+      onTap: () => _edit(person),
+      menu: [
+        if (person.canViewAttendance)
+          AdminRowMenuItem(
+            label: 'Attendance',
+            icon: Icons.event_note_outlined,
+            onSelected: () => _viewAttendance(person),
+          ),
+        if (person.canEnroll && enrolled && !person.isInactive)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(person),
+          ),
+        if (user != null)
+          AdminRowMenuItem(
+            label: 'Reset password',
+            icon: Icons.lock_reset_rounded,
+            onSelected: () => showResetAdminPasswordDialog(context, user),
+          ),
+        AdminRowMenuItem(
+          label: removeLabel,
+          icon: removeIcon,
+          danger: user == null || user.isActive,
+          onSelected: () => _remove(person),
+        ),
+      ],
     );
   }
 }

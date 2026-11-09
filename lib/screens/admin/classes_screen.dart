@@ -1,8 +1,12 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
+import '../../widgets/z_loading.dart';
 import '../../models/school.dart';
 import '../../models/class_group.dart';
 import '../../models/teacher.dart';
 import '../../services/firebase_service.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 
 class ClassesScreen extends StatefulWidget {
@@ -28,6 +32,9 @@ class _ClassesScreenState extends State<ClassesScreen> {
   String _searchQuery = '';
   String _schoolFilter = 'all';
 
+  /// 'all' | 'noLead' | 'noOrg' (view-only filter chips).
+  String _issueFilter = 'all';
+
   @override
   void initState() {
     super.initState();
@@ -35,7 +42,6 @@ class _ClassesScreenState extends State<ClassesScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getClasses(),
@@ -51,14 +57,26 @@ class _ClassesScreenState extends State<ClassesScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading classes: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
 
+  // Vocabulary shortcuts (lower-case, for running text).
+  String get _group => T.v.l(T.v.group);
+  String get _groups => T.v.l(T.v.groups);
+
+  String _membersN(int n) => T.v.l(n == 1 ? T.v.member : T.v.members);
+
+  /// "Grade" only reads right for schools; other organisations get "Code".
+  bool get _isSchool => T.v.type == OrgType.school;
+  String get _gradeLabel => _isSchool ? 'Grade' : 'Code';
+
   List<ClassGroup> get _filtered {
     return _classes.where((c) {
       if (_schoolFilter != 'all' && c.schoolId != _schoolFilter) return false;
+      if (_issueFilter == 'noLead' && _teacherNameFor(c).isNotEmpty) return false;
+      if (_issueFilter == 'noOrg' && _schoolFor(c) != null) return false;
       if (_searchQuery.isNotEmpty) {
         final q = _searchQuery.toLowerCase();
         final match = c.name.toLowerCase().contains(q) ||
@@ -70,105 +88,275 @@ class _ClassesScreenState extends State<ClassesScreen> {
     }).toList();
   }
 
+  School? _schoolFor(ClassGroup c) {
+    for (final s in widget.schools) {
+      if (s.id == c.schoolId) return s;
+    }
+    return null;
+  }
+
+  String _teacherNameFor(ClassGroup c) {
+    final stored = (c.teacherName ?? '').trim();
+    if (stored.isNotEmpty) return stored;
+    if (c.teacherId == null) return '';
+    return _teachers
+        .firstWhere(
+          (t) => t.id == c.teacherId,
+          orElse: () => const Teacher(name: '', schoolId: ''),
+        )
+        .name
+        .trim();
+  }
+
+  /// Filter chips for what needs fixing (only shown when something does):
+  /// "All 12 · No supervisor 2 · No site 1". Replaces the old stat tiles.
+  Widget? _buildIssueChips() {
+    final inOrg = _classes
+        .where((c) => _schoolFilter == 'all' || c.schoolId == _schoolFilter)
+        .toList();
+    final noLead = inOrg.where((c) => _teacherNameFor(c).isEmpty).length;
+    final noOrg = inOrg.where((c) => _schoolFor(c) == null).length;
+    final keys = <String>[
+      'all',
+      if (noLead > 0 || _issueFilter == 'noLead') 'noLead',
+      if (noOrg > 0 || _issueFilter == 'noOrg') 'noOrg',
+    ];
+    if (keys.length == 1) return null;
+    final labels = [
+      for (final k in keys)
+        switch (k) {
+          'noLead' => 'No ${T.v.l(T.v.lead)}',
+          'noOrg' => 'No ${T.v.l(T.v.org)}',
+          _ => 'All',
+        },
+    ];
+    final counts = [
+      for (final k in keys)
+        switch (k) {
+          'noLead' => noLead,
+          'noOrg' => noOrg,
+          _ => inOrg.length,
+        },
+    ];
+    return ZFilterChips(
+      labels: labels,
+      counts: counts,
+      selected: keys.indexOf(_issueFilter).clamp(0, keys.length - 1),
+      onSelected: (i) => setState(() => _issueFilter = keys[i]),
+    );
+  }
+
+  /// Empty states teach the next step: add one, or widen the filter.
+  Widget _buildEmpty() {
+    if (_classes.isEmpty) {
+      return ZEmpty(
+        icon: Icons.groups_outlined,
+        title: 'No $_groups yet',
+        action: ElevatedButton.icon(
+          onPressed: () => _showFormDialog(),
+          icon: const Icon(Icons.add, size: 18),
+          label: Text('Add $_group'),
+        ),
+      );
+    }
+    final canWiden = _issueFilter != 'all' || _schoolFilter != 'all';
+    return ZEmpty(
+      icon: Icons.search_off_rounded,
+      title: 'No match',
+      action: canWiden
+          ? OutlinedButton(
+              onPressed: () => setState(() {
+                _issueFilter = 'all';
+                _schoolFilter = 'all';
+              }),
+              child: const Text('Show all'),
+            )
+          : null,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const ZLoading();
     }
 
     final filtered = _filtered;
+    final chips = _buildIssueChips();
     return AdminListScaffold(
-      title: 'Classes',
-      subtitle: widget.showSchoolFilter
-          ? 'Manage class groups and student assignments'
-          : 'Class groups and student assignments',
-      searchHint: 'Search by name, grade, or level...',
+      title: T.v.groups,
+      subtitle: '',
+      searchHint: 'Search',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'Add Class',
+      addButtonLabel: 'Add $_group',
       onAddPressed: () => _showFormDialog(),
-      listContent: filtered.isEmpty
-          ? const AdminEmptyState(icon: Icons.class_outlined, message: 'No classes found')
-          : AdminListCard(
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) =>
-                    Divider(height: 1, color: Theme.of(context).colorScheme.outlineVariant),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
+      listContent: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (chips != null) ...[chips, const SizedBox(height: 12)],
+          if (filtered.isEmpty)
+            _buildEmpty()
+          else
+            ZListCard(
+              children: [
+                for (final c in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(c.id ?? c.name),
+                    child: _buildRow(c),
+                  ),
+              ],
             ),
+        ],
+      ),
     );
   }
 
+  /// Team row: name / "Lead · 12 members" / "[org ·] level · CODE",
+  /// one trailing tag when something is off, one overflow menu.
   Widget _buildRow(ClassGroup c) {
-    final schoolName = widget.schools
-        .firstWhere((s) => s.id == c.schoolId,
-            orElse: () => const School(name: 'Unknown school'))
-        .name;
-    final teacherName = c.teacherName ??
-        _teachers
-            .firstWhere(
-              (t) => t.id == c.teacherId,
-              orElse: () => const Teacher(name: '', schoolId: ''),
-            )
-            .name;
+    final s = Theme.of(context).colorScheme;
+    final meta = zMeta(context);
+    final warn = ZToneColors.of(context, ZTone.warn).fg;
+    final school = _schoolFor(c);
+    final showSchool = widget.showSchoolFilter && widget.schools.length > 1;
+    final teacherName = _teacherNameFor(c);
+    final grade = (c.grade ?? '').trim();
+    final level = (c.level ?? '').trim();
+    final count = c.studentIds.length;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
+    final line1 = Text.rich(
+      TextSpan(
+        style: TextStyle(fontSize: 13, color: s.onSurfaceVariant),
         children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: Colors.blue.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(8),
+          if (teacherName.isNotEmpty)
+            TextSpan(text: teacherName)
+          else
+            TextSpan(
+              text: 'No ${T.v.l(T.v.lead)}',
+              style: TextStyle(color: warn, fontWeight: FontWeight.w600),
             ),
-            child: const Icon(Icons.class_, color: Colors.blue),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  c.name,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    if (widget.showSchoolFilter && widget.schools.length > 1)
-                      schoolName,
-                    if (c.grade != null) c.grade!,
-                    if (teacherName.isNotEmpty) 'Teacher: $teacherName',
-                    '${c.studentIds.length} students',
-                  ].where((s) => s.isNotEmpty).join(' · '),
-                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12),
-                ),
-              ],
+          const TextSpan(text: '  ·  '),
+          if (count == 0)
+            TextSpan(text: 'No ${T.v.l(T.v.members)}')
+          else ...[
+            TextSpan(
+              text: '$count',
+              style: AppTheme.mono(fontSize: 12.5, color: s.onSurface),
             ),
-          ),
-          IconButton(
-            icon: Icon(Icons.edit, size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
-            onPressed: () => _showFormDialog(group: c),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _confirmDelete(c),
-          ),
+            TextSpan(text: ' ${_membersN(count)}'),
+          ],
         ],
       ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+
+    final parts = <InlineSpan>[
+      if (showSchool && school != null) TextSpan(text: school.name),
+      if (level.isNotEmpty) TextSpan(text: level),
+      if (grade.isNotEmpty)
+        TextSpan(text: grade, style: AppTheme.mono(fontSize: 12, color: meta)),
+    ];
+
+    // Only exceptions get a tag (single hue): no org = warn, inactive = grey.
+    final Widget? tag = school == null
+        ? ZTag('No ${T.v.l(T.v.org)}', tone: ZTone.warn)
+        : (!c.isActive ? const ZTag('Inactive') : null);
+
+    // Whole row opens the edit form (1 click); Delete sits in the menu.
+    return InkWell(
+      onTap: () => _showFormDialog(group: c),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 4, 10),
+        child: Row(
+          children: [
+            const ZIconBox(Icons.groups_rounded, size: 38),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    c.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.1,
+                      color: c.isActive ? s.onSurface : s.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  line1,
+                  if (parts.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text.rich(
+                      TextSpan(
+                        style: TextStyle(fontSize: 12.5, color: meta),
+                        children: [
+                          for (var i = 0; i < parts.length; i++) ...[
+                            if (i > 0) const TextSpan(text: '  ·  '),
+                            parts[i],
+                          ],
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (tag != null) ...[const SizedBox(width: 8), tag],
+            _rowMenu(c),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// One overflow menu per row (Edit / Delete).
+  Widget _rowMenu(ClassGroup c) {
+    final s = Theme.of(context).colorScheme;
+    return PopupMenuButton<String>(
+      tooltip: 'More',
+      icon: Icon(Icons.more_vert_rounded, color: s.onSurfaceVariant),
+      onSelected: (v) {
+        if (v == 'edit') {
+          _showFormDialog(group: c);
+        } else if (v == 'delete') {
+          _confirmDelete(c);
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem(
+          value: 'edit',
+          child: Row(
+            children: [
+              Icon(Icons.edit_outlined, size: 18, color: s.onSurfaceVariant),
+              const SizedBox(width: 12),
+              const Text('Edit'),
+            ],
+          ),
+        ),
+        PopupMenuItem(
+          value: 'delete',
+          child: Row(
+            children: [
+              Icon(Icons.delete_outline_rounded, size: 18, color: s.error),
+              const SizedBox(width: 12),
+              Text('Delete', style: TextStyle(color: s.error)),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -196,7 +384,7 @@ class _ClassesScreenState extends State<ClassesScreen> {
           return AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              isEdit ? 'Edit Class' : 'Add Class',
+              isEdit ? 'Edit $_group' : 'Add $_group',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: SizedBox(
@@ -208,13 +396,13 @@ class _ClassesScreenState extends State<ClassesScreen> {
                     TextField(
                       controller: nameController,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                      decoration: adminInputDecoration('Class Name', required: true),
+                      decoration: adminInputDecoration('Name', required: true),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     if (widget.schools.length > 1) ...[
                       DropdownButtonFormField<String?>(
                         value: schoolId,
-                        decoration: adminInputDecoration('School', required: true),
+                        decoration: adminInputDecoration(T.v.org, required: true),
                         dropdownColor: Theme.of(dialogCtx).colorScheme.surface,
                         style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
                         items: widget.schools
@@ -228,25 +416,25 @@ class _ClassesScreenState extends State<ClassesScreen> {
                           teacherId = null;
                         }),
                       ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 14),
                     ],
                     TextField(
                       controller: gradeController,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                      decoration: adminInputDecoration('Grade (e.g. "P4")'),
+                      decoration: adminInputDecoration(_gradeLabel),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     TextField(
                       controller: levelController,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                      decoration: adminInputDecoration('Level (e.g. "Primary")'),
+                      decoration: adminInputDecoration('Level'),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     DropdownButtonFormField<String?>(
                       value: teachersForSchool.any((t) => t.id == teacherId)
                           ? teacherId
                           : null,
-                      decoration: adminInputDecoration('Class Teacher'),
+                      decoration: adminInputDecoration(T.v.lead),
                       dropdownColor: Theme.of(dialogCtx).colorScheme.surface,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
                       items: [
@@ -259,11 +447,11 @@ class _ClassesScreenState extends State<ClassesScreen> {
                       ],
                       onChanged: (v) => setStateDialog(() => teacherId = v),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       value: isActive,
-                      activeColor: Theme.of(context).colorScheme.primary,
+                      activeThumbColor: Theme.of(context).colorScheme.primary,
                       title: Text('Active', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
                       onChanged: (v) => setStateDialog(() => isActive = v),
                     ),
@@ -282,7 +470,7 @@ class _ClassesScreenState extends State<ClassesScreen> {
                     : () async {
                         if (nameController.text.trim().isEmpty || schoolId == null) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Name and school are required')),
+                            SnackBar(content: Text('Name and ${T.v.l(T.v.org)} required')),
                           );
                           return;
                         }
@@ -320,7 +508,7 @@ class _ClassesScreenState extends State<ClassesScreen> {
                           Navigator.pop(dialogCtx);
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text(isEdit ? 'Class updated' : 'Class added'),
+                              content: Text(isEdit ? '${T.v.group} updated' : '${T.v.group} added'),
                             ),
                           );
                           await _load();
@@ -332,11 +520,7 @@ class _ClassesScreenState extends State<ClassesScreen> {
                           );
                         }
                       },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                ),
-                child: Text(isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add')),
+                child: Text(isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Add')),
               ),
             ],
           );
@@ -350,9 +534,9 @@ class _ClassesScreenState extends State<ClassesScreen> {
       context: context,
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
-        title: Text('Delete Class', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
+        title: Text('Delete ${c.name}?', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
         content: Text(
-          'Delete class "${c.name}"? This action cannot be undone.',
+          "This can't be undone.",
           style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
         actions: [
@@ -367,7 +551,7 @@ class _ClassesScreenState extends State<ClassesScreen> {
                 if (!mounted) return;
                 Navigator.pop(dialogCtx);
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Class deleted')),
+                  SnackBar(content: Text('${T.v.group} deleted')),
                 );
                 await _load();
                 widget.onDataChanged?.call();
@@ -378,8 +562,8 @@ class _ClassesScreenState extends State<ClassesScreen> {
               }
             },
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
+              backgroundColor: Theme.of(dialogCtx).colorScheme.error,
+              foregroundColor: Theme.of(dialogCtx).colorScheme.onError,
             ),
             child: const Text('Delete'),
           ),

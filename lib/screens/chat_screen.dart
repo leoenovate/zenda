@@ -1,7 +1,14 @@
-﻿import 'package:flutter/material.dart';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import '../widgets/z_loading.dart';
 import '../models/student.dart';
 import '../models/message.dart';
 import '../services/firebase_service.dart';
+import '../theme/app_colors.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import '../widgets/chat/message_bubble.dart';
 import '../widgets/chat/message_input.dart';
 import '../widgets/theme/theme_switcher.dart';
@@ -14,11 +21,11 @@ class ChatScreen extends StatefulWidget {
   final String userName;
 
   const ChatScreen({
-    Key? key,
+    super.key,
     required this.student,
     required this.userType,
     required this.userName,
-  }) : super(key: key);
+  });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -74,44 +81,60 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+
   @override
   Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final appBarFg =
+        Theme.of(context).appBarTheme.foregroundColor ?? s.onSurface;
+    final sessions = widget.student.sessionIds;
+
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 0,
         title: Row(
           children: [
-            CircleAvatar(
-              backgroundColor: Theme.of(context).colorScheme.primary,
-              radius: context.isMobile ? 14 : 16,
+            Container(
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
+              // Uniform grey avatar, shell tone on the basalt bar.
+              decoration: const BoxDecoration(
+                color: AppColors.shell2,
+                shape: BoxShape.circle,
+              ),
               child: Text(
-                widget.student.name[0].toUpperCase(),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: context.isMobile ? 12 : 14,
-                  fontWeight: FontWeight.bold,
+                ZAvatar.initials(widget.student.name),
+                style: const TextStyle(
+                  color: AppColors.cream,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
-            SizedBox(width: context.spacingXs),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     widget.student.name,
-                    style: TextStyle(
-                      fontSize: context.isMobile ? 14 : 16,
-                      fontWeight: FontWeight.bold,
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w600,
                     ),
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    widget.student.sessionIds.isEmpty
-                        ? 'No session'
-                        : '${widget.student.sessionIds.length} session${widget.student.sessionIds.length == 1 ? '' : 's'}',
+                    sessions.isEmpty
+                        ? 'No ${T.v.l(T.v.shift)}'
+                        : '${sessions.length} ${T.v.l(sessions.length == 1 ? T.v.shift : T.v.shifts)}',
                     style: TextStyle(
-                      fontSize: context.isMobile ? 10 : 12,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: appBarFg.withValues(alpha: 0.65),
                     ),
                   ),
                 ],
@@ -126,152 +149,137 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () {
               _showStudentInfo(context);
             },
-            tooltip: 'Student Info',
+            tooltip: '${T.v.member} info',
           ),
         ],
       ),
       body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: StreamBuilder<List<Message>>(
-                stream: _messagesStream,
-                builder: (context, snapshot) {
-                  if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
-                    return const Center(child: CircularProgressIndicator());
-                  }
-  
-                  if (snapshot.hasError) {
-                    return Center(
-                      child: Padding(
-                        padding: context.screenPadding,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.error_outline,
-                              size: context.isMobile ? 48 : 64,
-                              color: Colors.red.shade300,
-                            ),
-                            SizedBox(height: context.spacingSm),
-                            Text(
-                              'Error loading messages',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            SizedBox(height: context.spacingXs),
-                            Text(
-                              '${snapshot.error}',
-                              style: Theme.of(context).textTheme.bodyMedium,
-                              textAlign: TextAlign.center,
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  }
-  
-                  final messages = snapshot.data ?? [];
-                  if (messages.isEmpty) {
-                    return Center(
-                      child: Padding(
-                        padding: context.screenPadding,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.chat_bubble_outline,
-                              size: context.isMobile ? 48 : 64,
-                              color: Colors.grey.shade400,
-                            ),
-                            SizedBox(height: context.spacingSm),
-                            Text(
-                              'No messages yet',
-                              style: TextStyle(
-                                color: Colors.grey.shade600,
-                                fontSize: context.isMobile ? 14 : 16,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 920),
+            child: Column(
+              children: [
+                Expanded(
+                  child: StreamBuilder<List<Message>>(
+                    stream: _messagesStream,
+                    builder: (context, snapshot) {
+                      if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+                        return const ZLoading();
+                      }
+
+                      if (snapshot.hasError) {
+                        return Center(
+                          child: SingleChildScrollView(
+                            padding: context.screenPadding,
+                            // ZEmpty hides `message`, so the failure reason
+                            // goes in `action` to stay visible.
+                            child: ZEmpty(
+                              icon: Icons.error_outline_rounded,
+                              title: 'Couldn\'t load messages',
+                              action: Text(
+                                '${snapshot.error}',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                  fontSize: 13,
+                                ),
                               ),
                             ),
-                            SizedBox(height: context.spacingXs),
-                            Text(
-                              'Start the conversation!',
-                              style: TextStyle(
-                                color: Colors.grey.shade500,
-                                fontSize: context.isMobile ? 12 : 14,
-                              ),
+                          ),
+                        );
+                      }
+
+                      final messages = snapshot.data ?? [];
+                      if (messages.isEmpty) {
+                        return Center(
+                          child: SingleChildScrollView(
+                            padding: context.screenPadding,
+                            child: const ZEmpty(
+                              icon: Icons.chat_bubble_outline_rounded,
+                              title: 'No messages yet',
+                              message: 'Start the conversation!',
                             ),
-                          ],
+                          ),
+                        );
+                      }
+
+                      // Group messages by date
+                      final Map<String, List<Message>> messagesByDate = {};
+                      for (final message in messages) {
+                        final dateStr = _getDateString(message.timestamp);
+                        if (!messagesByDate.containsKey(dateStr)) {
+                          messagesByDate[dateStr] = [];
+                        }
+                        messagesByDate[dateStr]!.add(message);
+                      }
+
+                      return ListView.builder(
+                        controller: _scrollController,
+                        reverse: true,
+                        padding: EdgeInsets.symmetric(
+                          vertical: context.spacingMd,
+                          horizontal: context.isMobile ? 4 : context.spacingSm,
                         ),
-                      ),
-                    );
-                  }
-  
-                  // Group messages by date
-                  final Map<String, List<Message>> messagesByDate = {};
-                  for (final message in messages) {
-                    final dateStr = _getDateString(message.timestamp);
-                    if (!messagesByDate.containsKey(dateStr)) {
-                      messagesByDate[dateStr] = [];
-                    }
-                    messagesByDate[dateStr]!.add(message);
-                  }
-  
-                  return ListView.builder(
-                    controller: _scrollController,
-                    reverse: true,
-                    padding: EdgeInsets.symmetric(
-                      vertical: context.spacingMd,
-                      horizontal: context.isMobile ? 0 : context.spacingSm,
-                    ),
-                    itemCount: messagesByDate.keys.length,
-                    itemBuilder: (context, dateIndex) {
-                      final date = messagesByDate.keys.elementAt(dateIndex);
-                      final dateMessages = messagesByDate[date]!;
-  
-                      return Column(
-                        children: [
-                          _buildDateDivider(date),
-                          ...dateMessages.map((message) {
-                            return MessageBubble(
-                              message: message,
-                              isCurrentUser: message.sender == widget.userType,
-                            );
-                          }).toList(),
-                        ],
+                        itemCount: messagesByDate.keys.length,
+                        itemBuilder: (context, dateIndex) {
+                          final date = messagesByDate.keys.elementAt(dateIndex);
+                          final dateMessages = messagesByDate[date]!;
+
+                          return Column(
+                            children: [
+                              _buildDateDivider(date),
+                              ...dateMessages.map((message) {
+                                return MessageBubble(
+                                  key: ValueKey(message.id),
+                                  message: message,
+                                  isCurrentUser: message.sender == widget.userType,
+                                );
+                              }),
+                            ],
+                          );
+                        },
                       );
                     },
-                  );
-                },
-              ),
+                  ),
+                ),
+                MessageInput(
+                  studentId: widget.student.id!,
+                  sender: widget.userType,
+                  senderName: widget.userName,
+                  onMessageSent: _scrollToBottom,
+                ),
+              ],
             ),
-            MessageInput(
-              studentId: widget.student.id!,
-              sender: widget.userType,
-              senderName: widget.userName,
-              onMessageSent: _scrollToBottom,
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildDateDivider(String date) {
-    return Container(
-      margin: EdgeInsets.symmetric(vertical: context.spacingSm),
+    final s = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Expanded(child: Divider(color: Colors.grey.shade400)),
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: context.spacingXs),
+          Expanded(child: Divider(color: s.outlineVariant)),
+          Container(
+            margin: const EdgeInsets.symmetric(horizontal: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: BoxDecoration(
+              color: s.surfaceContainer,
+              borderRadius: BorderRadius.circular(6),
+            ),
             child: Text(
               date,
               style: TextStyle(
-                color: Colors.grey.shade500,
+                color: zMeta(context),
                 fontSize: 12,
+                fontWeight: FontWeight.w500,
               ),
             ),
           ),
-          Expanded(child: Divider(color: Colors.grey.shade400)),
+          Expanded(child: Divider(color: s.outlineVariant)),
         ],
       ),
     );
@@ -282,138 +290,105 @@ class _ChatScreenState extends State<ChatScreen> {
     if (date.year == now.year && date.month == now.month && date.day == now.day) {
       return 'Today';
     }
-    
+
     final yesterday = now.subtract(const Duration(days: 1));
     if (date.year == yesterday.year && date.month == yesterday.month && date.day == yesterday.day) {
       return 'Yesterday';
     }
-    
+
     if (now.difference(date).inDays < 7) {
       return DateFormat('EEEE').format(date); // Weekday name
     }
-    
+
     return DateFormat('MMMM d, yyyy').format(date);
   }
 
   void _showStudentInfo(BuildContext context) {
-    final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
-    
+    final student = widget.student;
+    // fatherName/motherName are the stored fields; they are shown as two
+    // neutral emergency contacts.
+    final c = T.v.contact;
+    final items = <(String, String, bool)>[
+      ('ID', student.registrationNumber ?? 'N/A', true),
+      ('Gender', student.gender == 'M' ? 'Male' : 'Female', false),
+      (T.v.shifts, student.sessionIds.isEmpty ? 'None' : '${student.sessionIds.length}', false),
+      ('$c 1', student.fatherName ?? 'N/A', false),
+      ('Phone', student.fatherPhone ?? 'N/A', true),
+      ('$c 2', student.motherName ?? 'N/A', false),
+      ('Phone', student.motherPhone ?? 'N/A', true),
+    ];
+    // AlertDialog measures intrinsic width, so size the grid explicitly
+    // (no LayoutBuilder) — two columns when there is room, one on phones.
+    final maxW = math.max(
+      200.0,
+      math.min(460.0, MediaQuery.sizeOf(context).width - 112),
+    );
+    final colW = maxW >= 360 ? (maxW - 16) / 2 : maxW;
+
     showDialog(
       context: context,
-      builder: (context) => Dialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
+      builder: (dialogContext) => AlertDialog(
+        title: Row(
+          children: [
+            ZAvatar(student.name, size: 44),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                student.name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
         ),
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: EdgeInsets.all(context.spacingMd),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+        content: SingleChildScrollView(
+          child: SizedBox(
+            width: maxW,
+            child: Wrap(
+              spacing: 16,
+              runSpacing: 14,
               children: [
-                // Header
-                Row(
-                  children: [
-                    CircleAvatar(
-                      backgroundColor: Theme.of(context).colorScheme.primary,
-                      radius: 20,
-                      child: Text(
-                        widget.student.name[0].toUpperCase(),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                    SizedBox(width: context.spacingSm),
-                    Expanded(
-                      child: Text(
-                        widget.student.name,
-                        style: Theme.of(context).textTheme.headlineSmall,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: context.spacingMd),
-                
-                // Student info in responsive grid
-                Wrap(
-                  spacing: context.spacingMd,
-                  runSpacing: context.spacingSm,
-                  children: [
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Registration', widget.student.registrationNumber ?? 'N/A'),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Gender', widget.student.gender == 'M' ? 'Male' : 'Female'),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem(
-                        'Sessions',
-                        widget.student.sessionIds.isEmpty
-                            ? 'None'
-                            : '${widget.student.sessionIds.length}',
-                      ),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Father\'s Name', widget.student.fatherName ?? 'N/A'),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Father\'s Phone', widget.student.fatherPhone ?? 'N/A'),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Mother\'s Name', widget.student.motherName ?? 'N/A'),
-                    ),
-                    SizedBox(
-                      width: isLandscape ? 180 : double.infinity,
-                      child: _buildInfoItem('Mother\'s Phone', widget.student.motherPhone ?? 'N/A'),
-                    ),
-                  ],
-                ),
-                SizedBox(height: context.spacingMd),
-                
-                // Close button
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Close'),
+                for (final (label, value, mono) in items)
+                  SizedBox(
+                    width: colW,
+                    child: _buildInfoItem(label, value, mono: mono),
                   ),
-                ),
               ],
             ),
           ),
         ),
+        actionsAlignment: MainAxisAlignment.end,
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildInfoItem(String label, String value) {
+  Widget _buildInfoItem(String label, String value, {bool mono = false}) {
+    final s = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
           label,
           style: TextStyle(
-            fontWeight: FontWeight.bold,
-            color: Theme.of(context).colorScheme.primary,
+            fontWeight: FontWeight.w500,
+            color: zMeta(context),
             fontSize: 12,
           ),
         ),
         const SizedBox(height: 4),
         Text(
           value,
-          style: const TextStyle(fontSize: 16),
+          style: mono && value != 'N/A'
+              ? AppTheme.mono(fontSize: 14, color: s.onSurface)
+              : TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: s.onSurface),
         ),
       ],
     );
   }
-} 
+}

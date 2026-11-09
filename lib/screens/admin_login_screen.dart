@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
+import 'login_screen.dart'
+    show ZendaAuthShell, ZendaCardTitle, ZendaSubmitButton;
 import 'school_admin_dashboard.dart';
 import 'system_owner_dashboard.dart';
 import 'teacher_dashboard_screen.dart';
 import '../services/auth_service.dart';
 import '../services/auth_storage_service.dart';
-import '../utils/responsive_builder.dart';
-import '../widgets/theme/theme_switcher.dart';
+import '../theme/app_colors.dart';
+import '../theme/terms.dart';
 
 class AdminLoginScreen extends StatefulWidget {
   const AdminLoginScreen({super.key});
@@ -61,7 +63,8 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(e.toString().replaceFirst('Exception: ', '')),
-          backgroundColor: Theme.of(context).colorScheme.error,
+          // Failure = solid orange (red is for destructive actions only).
+          backgroundColor: AppColors.orangeAction,
           duration: const Duration(seconds: 4),
         ),
       );
@@ -89,151 +92,87 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: colorScheme.surfaceContainerLowest,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        foregroundColor: colorScheme.onSurface,
-        iconTheme: IconThemeData(color: colorScheme.onSurface),
-        actions: const [ThemeSwitcher(onAppBar: false)],
-      ),
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: context.screenPadding,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: context.isDesktop ? 500 : double.infinity,
+    // The vocabulary loads asynchronously at start-up; rebuild when it lands.
+    return ListenableBuilder(
+      listenable: T.instance,
+      builder: (context, _) => _buildShell(context),
+    );
+  }
+
+  Widget _buildShell(BuildContext context) {
+    return ZendaAuthShell(
+      lead: 'Every scan,',
+      accent: 'accounted',
+      tail: ' for.',
+      subtitle: '${T.v.admin} sign-in.',
+      card: Form(
+        key: _formKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ZendaCardTitle(title: 'Sign in'),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _emailController,
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: 'Work email',
+                prefixIcon: Icon(Icons.alternate_email_rounded, size: 20),
               ),
-              child: Form(
-                key: _formKey,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        color: colorScheme.primary,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.admin_panel_settings,
-                        size: 48,
-                        color: colorScheme.onPrimary,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingXl),
-                    Text(
-                      'Admin Login',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 28 : 32,
-                        fontWeight: FontWeight.bold,
-                        color: colorScheme.onSurface,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingSm),
-                    Text(
-                      'Sign in to manage student attendance',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 14 : 16,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingXl),
-                    TextFormField(
-                      controller: _emailController,
-                      keyboardType: TextInputType.emailAddress,
-                      decoration: const InputDecoration(
-                        labelText: 'Email',
-                        prefixIcon: Icon(Icons.email),
-                      ),
-                      validator: (value) {
-                        if (value == null || value.isEmpty) {
-                          return 'Please enter your email';
-                        }
-                        if (!value.contains('@')) {
-                          return 'Please enter a valid email';
-                        }
-                        return null;
-                      },
-                    ),
-                    SizedBox(height: context.spacingMd),
-                    TextFormField(
-                      controller: _passwordController,
-                      obscureText: _obscurePassword,
-                      decoration: InputDecoration(
-                        labelText: 'Password',
-                        prefixIcon: const Icon(Icons.lock),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscurePassword
-                                ? Icons.visibility
-                                : Icons.visibility_off,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _obscurePassword = !_obscurePassword;
-                            });
-                          },
-                        ),
-                      ),
-                      validator: (value) {
-                        if (value == null || value.isEmpty) {
-                          return 'Please enter your password';
-                        }
-                        if (value.length < 6) {
-                          return 'Password must be at least 6 characters';
-                        }
-                        return null;
-                      },
-                    ),
-                    SizedBox(height: context.spacingMd),
-                    ElevatedButton(
-                      onPressed: _isLoading ? null : _login,
-                      style: ElevatedButton.styleFrom(
-                        padding: EdgeInsets.symmetric(
-                          vertical: context.isMobile ? 16 : 18,
-                        ),
-                      ),
-                      child:
-                          _isLoading
-                              ? SizedBox(
-                                height: 20,
-                                width: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                    colorScheme.onPrimary,
-                                  ),
-                                ),
-                              )
-                              : Text(
-                                'Login with Email',
-                                style: TextStyle(
-                                  fontSize: context.isMobile ? 16 : 18,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                    ),
-                    SizedBox(height: context.spacingMd),
-                    Text(
-                      'Note: Contact your administrator if you need an account',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 12 : 14,
-                        color: colorScheme.outline,
-                      ),
-                    ),
-                  ],
+              validator: (value) {
+                if (value == null || value.isEmpty) {
+                  return 'Required';
+                }
+                if (!value.contains('@')) {
+                  return 'Invalid email';
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _passwordController,
+              obscureText: _obscurePassword,
+              onFieldSubmitted: (_) {
+                if (!_isLoading) _login();
+              },
+              decoration: InputDecoration(
+                labelText: 'Password',
+                prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                suffixIcon: IconButton(
+                  tooltip: _obscurePassword ? 'Show password' : 'Hide password',
+                  icon: Icon(
+                    _obscurePassword
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                    size: 20,
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _obscurePassword = !_obscurePassword;
+                    });
+                  },
                 ),
               ),
+              validator: (value) {
+                if (value == null || value.isEmpty) {
+                  return 'Required';
+                }
+                if (value.length < 6) {
+                  return 'At least 6 characters';
+                }
+                return null;
+              },
             ),
-          ),
+            const SizedBox(height: 16),
+            ZendaSubmitButton(
+              label: 'Sign in',
+              loading: _isLoading,
+              onPressed: _login,
+            ),
+          ],
         ),
       ),
     );

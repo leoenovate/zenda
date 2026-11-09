@@ -8,6 +8,9 @@ class SystemConfig {
   final bool multiSchoolEnabled;
   final String? defaultCountry;
   final String? supportEmail;
+
+  /// Vocabulary preset: general | mining | business | school (see theme/terms.dart).
+  final String? organizationType;
   final DateTime? updatedAt;
 
   const SystemConfig({
@@ -18,6 +21,7 @@ class SystemConfig {
     this.multiSchoolEnabled = true,
     this.defaultCountry,
     this.supportEmail,
+    this.organizationType,
     this.updatedAt,
   });
 
@@ -46,6 +50,7 @@ class SystemConfig {
       multiSchoolEnabled: features['multiSchoolEnabled'] ?? true,
       defaultCountry: settings['defaultCountry'],
       supportEmail: settings['supportEmail'],
+      organizationType: settings['organizationType'],
       updatedAt: _parseDate(data['updatedAt']),
     );
   }
@@ -62,6 +67,7 @@ class SystemConfig {
       'settings': {
         if (defaultCountry != null) 'defaultCountry': defaultCountry,
         if (supportEmail != null) 'supportEmail': supportEmail,
+        if (organizationType != null) 'organizationType': organizationType,
       },
       'updatedAt': FieldValue.serverTimestamp(),
     };
@@ -75,6 +81,7 @@ class SystemConfig {
     bool? multiSchoolEnabled,
     String? defaultCountry,
     String? supportEmail,
+    String? organizationType,
   }) {
     return SystemConfig(
       version: version ?? this.version,
@@ -84,6 +91,7 @@ class SystemConfig {
       multiSchoolEnabled: multiSchoolEnabled ?? this.multiSchoolEnabled,
       defaultCountry: defaultCountry ?? this.defaultCountry,
       supportEmail: supportEmail ?? this.supportEmail,
+      organizationType: organizationType ?? this.organizationType,
       updatedAt: updatedAt,
     );
   }

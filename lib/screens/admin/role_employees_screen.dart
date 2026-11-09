@@ -10,8 +10,13 @@ import '../../models/worker.dart';
 import '../../services/device_enrollment_lookup_service.dart';
 import '../../services/firebase_service.dart';
 import '../../services/role_constants.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
+import '../../widgets/admin/enrollment_participant.dart';
+import '../../widgets/admin/person_device_enroll_dialog.dart';
+import 'teachers_screen.dart' show leadSubjectLabel;
 
 /// A unified row representing one assignable person — drawn from
 /// `workers/`, `teachers/` or `users/`.
@@ -25,10 +30,17 @@ class _Person {
 
   /// Ordered cardId candidates used to match this person against the
   /// device enrollment table. Mirrors `_EnrollmentParticipant`'s lookup:
-  /// `employeeId` first, falling back to the document id. Empty for kinds
-  /// that aren't enrollable (admin / staff users live in `users/` and
-  /// don't have an employeeId today).
+  /// `employeeId` first, falling back to the document id (admin / staff
+  /// users live in `users/` and are matched by their user id).
   final List<String?> cardCandidates;
+
+  /// Row meta after the kind word (speciality / email) and the mono ID.
+  final String? detail;
+  final String? code;
+  final bool isActive;
+  final Teacher? teacher;
+  final Worker? worker;
+  final app_user.AppUser? user;
 
   const _Person({
     required this.kind,
@@ -38,7 +50,20 @@ class _Person {
     required this.roleId,
     this.subtitle,
     this.cardCandidates = const [],
+    this.detail,
+    this.code,
+    this.isActive = true,
+    this.teacher,
+    this.worker,
+    this.user,
   });
+
+  EnrollmentParticipant? get participant {
+    if (teacher != null) return EnrollmentParticipant.fromTeacher(teacher!);
+    if (worker != null) return EnrollmentParticipant.fromWorker(worker!);
+    if (user != null) return EnrollmentParticipant.fromAdminUser(user!);
+    return null;
+  }
 }
 
 /// Lists every person assigned to a single custom [role] across workers,
@@ -89,7 +114,6 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getWorkers(),
@@ -110,7 +134,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Error loading employees: $e')));
+      ).showSnackBar(SnackBar(content: Text('Load failed: $e')));
     }
   }
 
@@ -140,11 +164,14 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
           schoolId: w.schoolId,
           roleId: w.roleId,
           subtitle: [
-            if ((w.employeeId ?? '').isNotEmpty) 'ID: ${w.employeeId}',
+            if ((w.employeeId ?? '').isNotEmpty) w.employeeId!,
             if ((w.phone ?? '').isNotEmpty) w.phone!,
             if ((w.email ?? '').isNotEmpty) w.email!,
           ].where((s) => s.isNotEmpty).join(' · '),
           cardCandidates: [w.employeeId, w.id],
+          code: w.employeeId,
+          isActive: w.isActive,
+          worker: w,
         ),
       );
     }
@@ -164,6 +191,10 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
             if ((t.email ?? '').isNotEmpty) t.email!,
           ].where((s) => s.isNotEmpty).join(' · '),
           cardCandidates: [t.employeeId, t.id],
+          detail: t.subject,
+          code: t.employeeId,
+          isActive: t.isActive,
+          teacher: t,
         ),
       );
     }
@@ -189,6 +220,11 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
             u.email,
             if ((u.phone ?? '').isNotEmpty) u.phone!,
           ].where((s) => s.isNotEmpty).join(' · '),
+          // Same card id the enroll flow uses for sign-in accounts.
+          cardCandidates: [u.id],
+          detail: displayName == u.email ? null : u.email,
+          isActive: u.isActive,
+          user: u,
         ),
       );
     }
@@ -229,59 +265,83 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _assigned;
-    final desc = widget.role.description;
     final headerExtras =
         _isUnassignedBucket
             ? null
             : OutlinedButton.icon(
               onPressed: _openEditRoleDialog,
-              icon: const Icon(Icons.edit, size: 18),
+              icon: const Icon(Icons.edit_outlined, size: 18),
               label: const Text('Edit role'),
             );
 
+    final roleSchoolId = widget.role.schoolId;
+    final members =
+        _people.where((p) {
+          if (p.schoolId != roleSchoolId) return false;
+          return _isUnassignedBucket
+              ? (p.roleId == null || p.roleId!.isEmpty)
+              : p.roleId == widget.role.id;
+        }).toList();
+    final enrollable = filtered.where((p) => p.isActive).toList();
+    final enrolledCount = enrollable.where(_isEnrolled).length;
+
+    final v = T.v;
     return AdminListScaffold(
       title: widget.role.name,
-      subtitle:
-          _isUnassignedBucket
-              ? 'People without a custom role assigned'
-              : ((desc != null && desc.isNotEmpty)
-                  ? desc
-                  : 'Manage employees assigned to this role'),
-      searchHint: 'Search assigned employees...',
+      searchHint: 'Search name or ID',
       searchQuery: _searchQuery,
-      onSearchChanged: (v) => setState(() => _searchQuery = v),
+      onSearchChanged: (q) => setState(() => _searchQuery = q),
       schools: widget.schools,
       schoolFilter: 'all',
       onSchoolFilterChanged: (_) {},
       showSchoolFilter: false,
-      addButtonLabel: 'Add new',
       onAddPressed: _openAddDialog,
       headerExtras: headerExtras,
+      countLine:
+          members.isEmpty
+              ? null
+              : AdminCountLine([
+                (members.length, members.length == 1 ? 'person' : 'people'),
+                (enrolledCount, 'enrolled'),
+              ]),
       listContent:
           filtered.isEmpty
-              ? AdminEmptyState(
-                icon: Icons.engineering_outlined,
-                message:
-                    _isUnassignedBucket
-                        ? 'Everyone has a custom role assigned.'
-                        : 'No employees assigned to this role yet',
-              )
-              : AdminListCard(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: filtered.length,
-                  separatorBuilder:
-                      (_, __) => Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                  itemBuilder: (_, i) => _buildAssignedRow(filtered[i]),
-                ),
+              ? (members.isEmpty
+                  ? ZEmpty(
+                    icon: Icons.groups_outlined,
+                    title:
+                        _isUnassignedBucket
+                            ? 'Everyone has a role'
+                            : 'No one yet',
+                    action:
+                        _isUnassignedBucket
+                            ? null
+                            : OutlinedButton.icon(
+                              onPressed: _openAddDialog,
+                              icon: const Icon(Icons.add, size: 18),
+                              label: Text('Add ${v.l(v.people)}'),
+                            ),
+                  )
+                  : ZEmpty(
+                    icon: Icons.search_off_rounded,
+                    title: 'No matches',
+                    action: OutlinedButton(
+                      onPressed: () => setState(() => _searchQuery = ''),
+                      child: const Text('Clear search'),
+                    ),
+                  ))
+              : ZListCard(
+                children: [
+                  for (final p in filtered)
+                    KeyedSubtree(
+                      key: ValueKey('${p.kind}:${p.id}'),
+                      child: _buildAssignedRow(p),
+                    ),
+                ],
               ),
     );
   }
@@ -290,123 +350,67 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
   // Row UI
   // ----------------------------------------------------------------------
 
-  Widget _buildAssignedRow(_Person p) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final isMobile = MediaQuery.of(context).size.width < 650;
-    final hits = _enrollments.findEnrollments(p.cardCandidates);
-    final subtitle = [
-      AuthRoles.kindLabel(p.kind),
-      if ((p.subtitle ?? '').isNotEmpty) p.subtitle!,
-    ].where((s) => s.isNotEmpty).join(' · ');
+  bool _isEnrolled(_Person p) =>
+      p.cardCandidates.isNotEmpty &&
+      _enrollments.findEnrollments(p.cardCandidates).isNotEmpty;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CircleAvatar(
-            backgroundColor: colorScheme.primary.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              p.name.isNotEmpty ? p.name[0].toUpperCase() : '?',
-              style: TextStyle(
-                color: colorScheme.primary,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+  /// avatar · name / `kind · detail · ID` · Enrolled or Enroll · ⋮
+  Widget _buildAssignedRow(_Person p) {
+    final hits = _enrollments.findEnrollments(p.cardCandidates);
+    final enrolled = hits.isNotEmpty;
+    final canEnroll = p.isActive && p.participant != null;
+
+    return AdminPersonRow(
+      // Tap = move to another role (the row's "edit"); the rest is in ⋮.
+      onTap: () => _openMoveDialog(p),
+      name: p.name,
+      meta: [AuthRoles.kindLabel(p.kind), p.detail],
+      code: p.code,
+      trailing:
+          p.isActive
+              ? EnrollTrailing(
+                enrolled: enrolled,
+                enrollments: hits,
+                onEnroll: canEnroll ? () => _enroll(p) : null,
+              )
+              : const ZTag('Inactive', tone: ZTone.warn),
+      menu: [
+        AdminRowMenuItem(
+          label: 'Move',
+          icon: Icons.swap_horiz_rounded,
+          onSelected: () => _openMoveDialog(p),
+        ),
+        if (enrolled && canEnroll)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(p),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  p.name,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                  maxLines: isMobile ? 2 : 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                if (isMobile && hits.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: EnrolledBadge(enrollments: hits),
-                  ),
-                ],
-              ],
-            ),
+        if (!_isUnassignedBucket)
+          AdminRowMenuItem(
+            label: 'Remove',
+            icon: Icons.person_remove_outlined,
+            danger: true,
+            onSelected: () => _confirmRemove(p),
           ),
-          if (!isMobile && hits.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(left: 8, right: 8),
-              child: EnrolledBadge(enrollments: hits),
-            ),
-          PopupMenuButton<_RowAction>(
-            tooltip: 'More',
-            icon: Icon(
-              Icons.more_vert,
-              size: 20,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            onSelected: (action) {
-              switch (action) {
-                case _RowAction.move:
-                  _openMoveDialog(p);
-                  break;
-                case _RowAction.remove:
-                  _confirmRemove(p);
-                  break;
-              }
-            },
-            itemBuilder:
-                (_) => [
-                  PopupMenuItem<_RowAction>(
-                    value: _RowAction.move,
-                    child: Row(
-                      children: const [
-                        Icon(Icons.swap_horiz, size: 18),
-                        SizedBox(width: 8),
-                        Text('Move to another role'),
-                      ],
-                    ),
-                  ),
-                  if (!_isUnassignedBucket)
-                    PopupMenuItem<_RowAction>(
-                      value: _RowAction.remove,
-                      child: Row(
-                        children: const [
-                          Icon(
-                            Icons.person_remove_outlined,
-                            size: 18,
-                            color: Colors.red,
-                          ),
-                          SizedBox(width: 8),
-                          Text(
-                            'Remove from this role',
-                            style: TextStyle(color: Colors.red),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-          ),
-        ],
-      ),
+      ],
     );
+  }
+
+  /// Person-first fingerprint enrollment: Enroll → tap a device (2 taps).
+  Future<void> _enroll(_Person p) async {
+    final participant = p.participant;
+    if (participant == null) return;
+    final result = await enrollPersonOnDevice(
+      context,
+      participant: participant,
+      schoolId: p.schoolId,
+    );
+    if (result == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${p.name} enrolled')),
+    );
+    unawaited(_loadEnrollments());
   }
 
   // ----------------------------------------------------------------------
@@ -465,8 +469,8 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
 
               final dialogTitle =
                   _isUnassignedBucket
-                      ? 'Unassign people from their roles'
-                      : 'Add employees to ${widget.role.name}';
+                      ? 'Unassign people'
+                      : 'Add to ${widget.role.name}';
               return AlertDialog(
                 backgroundColor: colorScheme.surface,
                 title: Text(
@@ -475,13 +479,16 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                 ),
                 content: SizedBox(
                   width: 460,
-                  height: 480,
+                  height: (MediaQuery.sizeOf(dialogCtx).height * 0.6).clamp(
+                    260.0,
+                    480.0,
+                  ),
                   child: Column(
                     children: [
                       TextField(
                         autofocus: true,
                         decoration: const InputDecoration(
-                          hintText: 'Search by name, ID, email or phone...',
+                          hintText: 'Search',
                           prefixIcon: Icon(Icons.search),
                         ),
                         onChanged:
@@ -494,8 +501,8 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 ? Center(
                                   child: Text(
                                     _isUnassignedBucket
-                                        ? 'No assigned people to unassign'
-                                        : 'Every existing person is already assigned. Create a new one instead.',
+                                        ? 'No one to unassign'
+                                        : 'Everyone is assigned',
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       color: colorScheme.onSurfaceVariant,
@@ -505,7 +512,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 : filtered.isEmpty
                                 ? Center(
                                   child: Text(
-                                    'No matching employees',
+                                    'No matches',
                                     style: TextStyle(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
@@ -548,7 +555,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                       subtitle: Text(
                                         [
                                           AuthRoles.kindLabel(p.kind),
-                                          'Currently: ${currentRoleNameForPerson(p)}',
+                                          currentRoleNameForPerson(p),
                                         ].join(' · '),
                                         style: TextStyle(
                                           color: colorScheme.onSurfaceVariant,
@@ -560,10 +567,10 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                               ? Tooltip(
                                                 message:
                                                     'Will be moved from ${currentRoleNameForPerson(p)}',
-                                                child: const Icon(
+                                                child: Icon(
                                                   Icons.swap_horiz,
                                                   size: 18,
-                                                  color: Colors.orange,
+                                                  color: colorScheme.primary,
                                                 ),
                                               )
                                               : null,
@@ -626,13 +633,10 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 }
                                 if (!mounted) return;
                                 Navigator.pop(dialogCtx);
-                                final personLabel =
-                                    selected.length == 1 ? 'person' : 'people';
                                 final msg =
                                     _isUnassignedBucket
-                                        ? 'Unassigned ${selected.length} $personLabel'
-                                        : 'Assigned ${selected.length} $personLabel '
-                                            'to ${widget.role.name}';
+                                        ? 'Unassigned ${selected.length}'
+                                        : 'Added ${selected.length} to ${widget.role.name}';
                                 ScaffoldMessenger.of(
                                   context,
                                 ).showSnackBar(SnackBar(content: Text(msg)));
@@ -645,13 +649,9 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: Text(
                       isSaving
-                          ? 'Saving...'
+                          ? 'Saving…'
                           : (selected.isEmpty
                               ? 'Add'
                               : 'Add ${selected.length}'),
@@ -690,7 +690,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
               return AlertDialog(
                 backgroundColor: colorScheme.surface,
                 title: Text(
-                  'Add new',
+                  'New person',
                   style: TextStyle(color: colorScheme.onSurface),
                 ),
                 content: SizedBox(
@@ -702,7 +702,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                         DropdownButtonFormField<String>(
                           initialValue: kind,
                           decoration: adminInputDecoration(
-                            'Employee type',
+                            'Type',
                             required: true,
                           ),
                           items: [
@@ -722,7 +722,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                           controller: nameController,
                           autofocus: true,
                           decoration: adminInputDecoration(
-                            'Full name',
+                            'Name',
                             required: true,
                           ),
                         ),
@@ -737,7 +737,9 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                         if (isTeacher) ...[
                           TextField(
                             controller: subjectController,
-                            decoration: adminInputDecoration('Subject'),
+                            decoration: adminInputDecoration(
+                              leadSubjectLabel(),
+                            ),
                           ),
                           const SizedBox(height: 16),
                         ],
@@ -761,7 +763,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                             controller: passwordController,
                             obscureText: true,
                             decoration: adminInputDecoration(
-                              'Temporary password',
+                              'Password',
                               required: true,
                             ),
                           ),
@@ -791,7 +793,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                               if (name.isEmpty) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('Full name is required'),
+                                    content: Text('Name required'),
                                   ),
                                 );
                                 return;
@@ -799,9 +801,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                               if (isUserAccount && !email.contains('@')) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text(
-                                      'A valid email is required for admin/staff accounts',
-                                    ),
+                                    content: Text('Valid email required'),
                                   ),
                                 );
                                 return;
@@ -809,9 +809,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                               if (isUserAccount && password.length < 6) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text(
-                                      'Password must be at least 6 characters',
-                                    ),
+                                    content: Text('Min. 6 characters'),
                                   ),
                                 );
                                 return;
@@ -874,10 +872,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 Navigator.pop(dialogCtx);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
-                                    content: Text(
-                                      'Created $name'
-                                      '${roleId == null ? '' : ' in ${widget.role.name}'}',
-                                    ),
+                                    content: Text('Created $name'),
                                   ),
                                 );
                                 await _load();
@@ -889,11 +884,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
-                    child: Text(isSaving ? 'Saving...' : 'Create'),
+                    child: Text(isSaving ? 'Saving…' : 'Create'),
                   ),
                 ],
               );
@@ -942,8 +933,8 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                     children: [
                       Text(
                         _isUnassignedBucket
-                            ? 'Currently unassigned'
-                            : 'Currently in ${widget.role.name}',
+                            ? 'Unassigned'
+                            : 'From ${widget.role.name}',
                         style: TextStyle(
                           color: colorScheme.onSurfaceVariant,
                           fontSize: 12,
@@ -952,7 +943,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                       const SizedBox(height: 12),
                       if (targetRoles.isEmpty && _isUnassignedBucket)
                         Text(
-                          'No other roles defined yet for this kind.',
+                          'No other roles',
                           style: TextStyle(color: colorScheme.onSurface),
                         )
                       else
@@ -1037,11 +1028,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
-                    child: Text(isSaving ? 'Saving...' : 'Apply'),
+                    child: Text(isSaving ? 'Saving…' : 'Move'),
                   ),
                 ],
               );
@@ -1088,7 +1075,9 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 Navigator.pop(dialogCtx);
                                 _confirmDeleteRole();
                               },
-                      style: TextButton.styleFrom(foregroundColor: Colors.red),
+                      style: TextButton.styleFrom(
+                        foregroundColor: colorScheme.error,
+                      ),
                       child: const Text('Delete'),
                     ),
                   ],
@@ -1105,7 +1094,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                           autofocus: true,
                           style: TextStyle(color: colorScheme.onSurface),
                           decoration: adminInputDecoration(
-                            'Role name',
+                            'Name',
                             required: true,
                           ),
                         ),
@@ -1120,7 +1109,6 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           value: isActive,
-                          activeColor: colorScheme.primary,
                           title: Text(
                             'Active',
                             style: TextStyle(color: colorScheme.onSurface),
@@ -1148,7 +1136,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                               if (name.isEmpty) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('Role name is required'),
+                                    content: Text('Name required'),
                                   ),
                                 );
                                 return;
@@ -1156,7 +1144,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                               if (role.id == null) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('Role is missing an id'),
+                                    content: Text('Role has no ID'),
                                   ),
                                 );
                                 return;
@@ -1186,11 +1174,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
-                    child: Text(isSaving ? 'Saving...' : 'Save'),
+                    child: Text(isSaving ? 'Saving…' : 'Save'),
                   ),
                 ],
               );
@@ -1207,12 +1191,11 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Delete role',
+              'Delete ${role.name}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Delete "${role.name}"? '
-              'Any employees currently assigned to this role will be unassigned.',
+              'Its people become unassigned.',
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -1238,9 +1221,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                     Navigator.pop(dialogCtx);
                     final msg =
                         cleared > 0
-                            ? 'Role deleted · '
-                                '$cleared ${cleared == 1 ? 'employee' : 'employees'} '
-                                'unassigned'
+                            ? 'Role deleted · $cleared unassigned'
                             : 'Role deleted';
                     ScaffoldMessenger.of(
                       context,
@@ -1254,8 +1235,8 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),
@@ -1271,12 +1252,11 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Remove from role',
+              'Remove ${person.name}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Remove ${person.name} from "${widget.role.name}"? '
-              'The ${AuthRoles.kindLabel(person.kind).toLowerCase()} record stays — only the role assignment is cleared.',
+              'Only the role is cleared.',
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -1298,9 +1278,7 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                     Navigator.pop(dialogCtx);
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text(
-                          '${person.name} removed from ${widget.role.name}',
-                        ),
+                        content: Text('${person.name} removed'),
                       ),
                     );
                     await _load();
@@ -1312,8 +1290,8 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Remove'),
               ),
@@ -1322,5 +1300,3 @@ class _RoleEmployeesScreenState extends State<RoleEmployeesScreen> {
     );
   }
 }
-
-enum _RowAction { move, remove }

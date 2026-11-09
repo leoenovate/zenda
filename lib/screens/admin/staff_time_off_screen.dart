@@ -14,6 +14,8 @@ import '../../models/user.dart' as app_user;
 import '../../models/worker.dart';
 import '../../services/firebase_service.dart';
 import '../../services/role_constants.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 
 class StaffTimeOffScreen extends StatefulWidget {
@@ -91,7 +93,6 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
       AuthRoles.isAdminLike(u.role);
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getWorkers(),
@@ -113,7 +114,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading time off: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
@@ -231,18 +232,48 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
     final people = _peopleForSchoolFilter;
+    final scoped = _schoolFilter == 'all'
+        ? _entries
+        : _entries.where((e) => e.schoolId == _schoolFilter).toList();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    DateTime day(DateTime d) => DateTime(d.year, d.month, d.day);
+    final awayToday = scoped
+        .where((e) =>
+            !day(e.startDate).isAfter(today) && !day(e.endDate).isBefore(today))
+        .length;
+    final upcoming =
+        scoped.where((e) => day(e.startDate).isAfter(today)).length;
+    final pending = scoped.where((e) => e.status == 'pending').length;
+    const statuses = ['all', 'pending', 'approved'];
 
+    final v = T.v;
     return AdminListScaffold(
-      title: 'Time off',
-      subtitle: widget.showSchoolFilter
-          ? 'Planned absences for teachers, administrators, and staff'
-          : 'Planned absences for people at your school',
-      searchHint: 'Search by name or notes…',
+      title: v.leave,
+      chips: scoped.isEmpty
+          ? null
+          : ZFilterChips(
+              labels: const ['All', 'Pending', 'Approved'],
+              counts: [
+                null,
+                pending,
+                scoped.where((e) => e.status == 'approved').length,
+              ],
+              selected: statuses.indexOf(_statusFilter).clamp(0, 2),
+              onSelected: (i) => setState(() => _statusFilter = statuses[i]),
+            ),
+      countLine: scoped.isEmpty
+          ? null
+          : AdminCountLine([
+              (awayToday, 'away today'),
+              (upcoming == 0 ? null : upcoming, 'upcoming'),
+            ]),
+      searchHint: 'Search name or note',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
@@ -258,7 +289,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
         FilterOption(
           value: _roleKindFilter,
           items: [
-            const DropdownMenuItem(value: 'all', child: Text('All roles')),
+            const DropdownMenuItem(value: 'all', child: Text('All kinds')),
             for (final kind in AuthRoles.allKinds)
               DropdownMenuItem(
                 value: kind,
@@ -294,172 +325,96 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
           ],
           onChanged: (v) => setState(() => _typeFilter = v ?? 'all'),
         ),
-        FilterOption(
-          value: _statusFilter,
-          items: const [
-            DropdownMenuItem(value: 'all', child: Text('All statuses')),
-            DropdownMenuItem(value: 'approved', child: Text('Approved')),
-            DropdownMenuItem(value: 'pending', child: Text('Pending')),
-          ],
-          onChanged: (v) => setState(() => _statusFilter = v ?? 'all'),
-        ),
       ],
-      addButtonLabel: 'Add time off',
       onAddPressed: people.isEmpty ? null : () => _showFormDialog(),
       listContent: filtered.isEmpty
-          ? AdminEmptyState(
-              icon: Icons.event_busy_outlined,
-              message: people.isEmpty
-                  ? 'Add teachers, administrators, or workers before recording time off'
-                  : 'No time off entries match your filters',
-            )
-          : AdminListCard(
-              child: ListView.separated(
-                key: const PageStorageKey('staff_time_off_list'),
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) => Divider(
-                  height: 1,
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
+          ? (people.isEmpty
+              ? const ZEmpty(
+                  icon: Icons.group_add_outlined,
+                  title: 'Add people first',
+                )
+              : scoped.isEmpty
+                  ? ZEmpty(
+                      icon: Icons.event_busy_outlined,
+                      title: 'No ${v.l(v.leave)} yet',
+                      action: OutlinedButton.icon(
+                        onPressed: () => _showFormDialog(),
+                        icon: const Icon(Icons.add, size: 18),
+                        label: Text('Add ${v.l(v.leave)}'),
+                      ),
+                    )
+                  : ZEmpty(
+                      icon: Icons.search_off_rounded,
+                      title: 'No matches',
+                      action: OutlinedButton(
+                        onPressed: () => setState(() {
+                          _searchQuery = '';
+                          _personFilter = 'all';
+                          _roleKindFilter = 'all';
+                          _typeFilter = 'all';
+                          _statusFilter = 'all';
+                        }),
+                        child: const Text('Clear filters'),
+                      ),
+                    ))
+          : ZListCard(
+              key: const PageStorageKey('staff_time_off_list'),
+              children: [
+                for (final e in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(e.id),
+                    child: _buildRow(e),
+                  ),
+              ],
             ),
     );
   }
 
+  /// Short date for rows: "9 Nov" this year, "9 Nov 2025" otherwise.
+  static String _shortDate(DateTime d) => d.year == DateTime.now().year
+      ? DateFormat('d MMM').format(d)
+      : DateFormat('d MMM yyyy').format(d);
+
+  /// avatar · name / `type · kind · 9 Nov – 12 Nov` · status tag · ⋮
   Widget _buildRow(StaffTimeOff e) {
-    final colorScheme = Theme.of(context).colorScheme;
     final schoolName = widget.schools
-        .firstWhere(
-          (s) => s.id == e.schoolId,
-          orElse: () => const School(name: 'Unknown school'),
-        )
-        .name;
+        .where((s) => s.id == e.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
+    final sameDay = DateUtils.isSameDay(e.startDate, e.endDate);
+    final range = sameDay
+        ? _shortDate(e.startDate)
+        : '${_shortDate(e.startDate)} – ${_shortDate(e.endDate)}';
+    final isPending = e.status == 'pending';
 
-    final kindLabel = AuthRoles.kindLabel(e.assigneeKind);
-
-    final range = e.startDate == e.endDate
-        ? _dateFmt.format(e.startDate)
-        : '${_dateFmt.format(e.startDate)} – ${_dateFmt.format(e.endDate)}';
-
-    final statusColor = e.status == 'pending'
-        ? colorScheme.tertiary
-        : colorScheme.primary;
-
-    return Padding(
-      key: ValueKey(e.id),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CircleAvatar(
-            backgroundColor: colorScheme.primaryContainer,
-            radius: 20,
-            child: Text(
-              e.assigneeName.isNotEmpty
-                  ? e.assigneeName[0].toUpperCase()
-                  : '?',
-              style: TextStyle(
-                color: colorScheme.onPrimaryContainer,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+    return AdminPersonRow(
+      onTap: () => _showFormDialog(existing: e),
+      name: e.assigneeName,
+      meta: [
+        _typeLabel(e.type),
+        AuthRoles.kindLabel(e.assigneeKind),
+        if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
+      ],
+      code: range,
+      trailing: isPending
+          ? const ZTag('Pending', tone: ZTone.warn)
+          : const ZTag('Approved', tone: ZTone.good),
+      menu: [
+        if (e.hasAttachment)
+          AdminRowMenuItem(
+            label: e.hasBase64Attachment ? 'View image' : 'Open document',
+            icon: e.hasBase64Attachment
+                ? Icons.image_outlined
+                : Icons.attach_file_rounded,
+            onSelected: () => _openStaffAttachment(e),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  e.assigneeName,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    if (widget.showSchoolFilter && widget.schools.length > 1)
-                      schoolName,
-                    kindLabel,
-                    range,
-                    _typeLabel(e.type),
-                  ].where((s) => s.isNotEmpty).join(' · '),
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-                if (e.hasAttachment) ...[
-                  const SizedBox(height: 6),
-                  InkWell(
-                    onTap: () => _openStaffAttachment(e),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          e.hasBase64Attachment
-                              ? Icons.image_outlined
-                              : Icons.attach_file,
-                          size: 16,
-                          color: colorScheme.primary,
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            e.attachmentFileName ??
-                                (e.hasBase64Attachment
-                                    ? 'Supporting image'
-                                    : 'Supporting document'),
-                            style: TextStyle(
-                              color: colorScheme.primary,
-                              fontSize: 12,
-                              decoration: TextDecoration.underline,
-                              decorationColor: colorScheme.primary,
-                            ),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 6),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    e.status == 'pending' ? 'Pending' : 'Approved',
-                    style: TextStyle(
-                      color: statusColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: Icon(Icons.edit,
-                size: 18, color: colorScheme.onSurfaceVariant),
-            onPressed: () => _showFormDialog(existing: e),
-          ),
-          IconButton(
-            icon:
-                const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _confirmDelete(e),
-          ),
-        ],
-      ),
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(e),
+        ),
+      ],
     );
   }
 
@@ -485,7 +440,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(title ?? 'Supporting image'),
+        title: Text(title ?? 'Image'),
         content: SizedBox(
           width: 400,
           height: 400,
@@ -546,9 +501,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Image is too large for Firestore (max '
-              '${(_maxAttachmentRawBytes / 1024).round()} KB). '
-              'Choose a smaller photo.',
+              'Image too large (max ${(_maxAttachmentRawBytes / 1024).round()} KB)',
             ),
           ),
         );
@@ -559,7 +512,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Encoded image exceeds safe Firestore document size'),
+            content: Text('Image too large'),
           ),
         );
         return;
@@ -612,9 +565,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
     var people = _peopleWithExistingFallback(existing);
     if (people.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No teachers, administrators, or workers available'),
-        ),
+        const SnackBar(content: Text('No one available')),
       );
       return;
     }
@@ -647,7 +598,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
           return AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              isEdit ? 'Edit time off' : 'Add time off',
+              isEdit ? 'Edit ${T.v.l(T.v.leave)}' : 'Add ${T.v.l(T.v.leave)}',
               style:
                   TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
@@ -779,7 +730,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                     Align(
                       alignment: Alignment.centerLeft,
                       child: Text(
-                        'Supporting image',
+                        'Image',
                         style: TextStyle(
                           color:
                               Theme.of(context).colorScheme.onSurfaceVariant,
@@ -799,15 +750,6 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                         title: Text(
                           pendingAttachmentName!,
                           overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          'Will be saved in Firestore (Base64)',
-                          style: TextStyle(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
-                            fontSize: 12,
-                          ),
                         ),
                         trailing: IconButton(
                           icon: const Icon(Icons.close),
@@ -833,8 +775,8 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                         title: Text(
                           existing.attachmentFileName ??
                               (existing.hasBase64Attachment
-                                  ? 'Supporting image'
-                                  : 'Supporting document'),
+                                  ? 'Image'
+                                  : 'Document'),
                           overflow: TextOverflow.ellipsis,
                         ),
                         trailing: Wrap(
@@ -906,8 +848,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Text(
-                        'JPEG, PNG, GIF, WebP · stored in Firestore · max '
-                        '${(_maxAttachmentRawBytes / 1024).round()} KB',
+                        'Max ${(_maxAttachmentRawBytes / 1024).round()} KB',
                         style: TextStyle(
                           color: Theme.of(context)
                               .colorScheme
@@ -937,8 +878,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                         if (end.isBefore(start)) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
-                              content: Text(
-                                  'End date cannot be before start date'),
+                              content: Text('End is before start'),
                             ),
                           );
                           return;
@@ -1018,7 +958,9 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content: Text(
-                                isEdit ? 'Time off updated' : 'Time off added',
+                                isEdit
+                                    ? '${T.v.leave} updated'
+                                    : '${T.v.leave} added',
                               ),
                             ),
                           );
@@ -1037,7 +979,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                   foregroundColor: Theme.of(context).colorScheme.onPrimary,
                 ),
                 child:
-                    Text(isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add')),
+                    Text(isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Add')),
               ),
             ],
           );
@@ -1052,11 +994,11 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
         title: Text(
-          'Delete time off',
+          "Delete ${e.assigneeName}'s ${T.v.l(T.v.leave)}?",
           style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
         ),
         content: Text(
-          "Remove ${e.assigneeName}'s entry (${_dateFmt.format(e.startDate)} – ${_dateFmt.format(e.endDate)})?",
+          '${_dateFmt.format(e.startDate)} – ${_dateFmt.format(e.endDate)}',
           style:
               TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
@@ -1078,7 +1020,7 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
                 Navigator.pop(dialogCtx);
                 if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Time off deleted')),
+                  SnackBar(content: Text('${T.v.leave} deleted')),
                 );
                 await _load();
                 widget.onDataChanged?.call();
@@ -1090,8 +1032,8 @@ class _StaffTimeOffScreenState extends State<StaffTimeOffScreen> {
               }
             },
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             child: const Text('Delete'),
           ),

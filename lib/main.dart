@@ -8,14 +8,20 @@ import 'screens/system_owner_dashboard.dart';
 import 'screens/parent_dashboard_screen.dart';
 import 'screens/teacher_dashboard_screen.dart';
 import 'services/auth_service.dart';
+import 'services/app_ready.dart';
+import 'services/app_update/update_service.dart';
 import 'services/auth_storage_service.dart';
+import 'services/fast_read.dart';
 import 'services/firebase_service.dart';
 import 'models/student.dart';
 import 'models/attendance.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
+import 'theme/terms.dart';
 import 'utils/web_brand_sync.dart';
+import 'widgets/app_update/update_overlay.dart';
+import 'widgets/z_loading.dart';
 
 // Synthetic student used when the demo parent (STD001) resumes a session but
 // no matching student exists in Firestore. Kept in sync with the equivalent
@@ -60,6 +66,9 @@ void main() async {
     // Ensure Flutter is initialized
     WidgetsFlutterBinding.ensureInitialized();
 
+    // Keep the launch screen up until the first screen has its data.
+    AppReady.hold();
+
     // Initialize Firebase with platform-specific options
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
@@ -67,6 +76,14 @@ void main() async {
 
     // Log successful initialization
     print('Firebase successfully initialized');
+
+    // On-device cache + cache-first reads: screens show data instantly and
+    // refresh in the background. Must run before any Firestore use.
+    await FastRead.init();
+
+    // Vocabulary (general / mining / business / school) from system/config.
+    // Not awaited: the app starts in general wording and switches if needed.
+    T.instance.load();
 
     runApp(_buildApp());
   } catch (e) {
@@ -76,6 +93,9 @@ void main() async {
 }
 
 Widget _buildApp() {
+  // Over-the-air updates: checks Cloudflare for a newer build and switches to
+  // it at start-up, on resume and on navigation (no-op in dev builds).
+  UpdateService.instance.start();
   return ChangeNotifierProvider<ThemeController>(
     create: (_) => ThemeController()..load(),
     child: const MyApp(),
@@ -88,12 +108,21 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<ThemeController>();
+    // Rebuild the whole app when the organisation vocabulary changes.
+    return ListenableBuilder(
+      listenable: T.instance,
+      builder: (context, _) => _buildMaterialApp(controller),
+    );
+  }
+
+  Widget _buildMaterialApp(ThemeController controller) {
     return MaterialApp(
-      title: 'School Attendance System',
+      title: 'Zenda Attendance',
       theme: AppTheme.light(primary: controller.primary),
       darkTheme: AppTheme.dark(primary: controller.primary),
       themeMode: controller.mode,
       initialRoute: '/',
+      navigatorObservers: [UpdateService.instance.navigatorObserver],
       routes: {
         '/': (context) => const AuthWrapper(),
         '/login': (context) => const LoginScreen(),
@@ -110,7 +139,7 @@ class MyApp extends StatelessWidget {
           child: _WebBrandListener(
             primary: controller.primary,
             isDark: controller.isDarkResolved,
-            child: child!,
+            child: UpdateOverlay(child: child!),
           ),
         );
       },
@@ -184,6 +213,7 @@ class _AuthWrapperState extends State<AuthWrapper> {
           setState(() {
             _initialScreen = const LoginScreen();
             _isLoading = false;
+            AppReady.release();
           });
         }
         return;
@@ -263,6 +293,8 @@ class _AuthWrapperState extends State<AuthWrapper> {
           _initialScreen = targetScreen ?? const LoginScreen();
           _isLoading = false;
         });
+        // Dashboards release the launch screen after their first data load.
+        if (_initialScreen is LoginScreen) AppReady.release();
       }
     } catch (e) {
       print('Error checking auth status: $e');
@@ -270,6 +302,7 @@ class _AuthWrapperState extends State<AuthWrapper> {
         setState(() {
           _initialScreen = const LoginScreen();
           _isLoading = false;
+          AppReady.release();
         });
       }
     }
@@ -278,7 +311,7 @@ class _AuthWrapperState extends State<AuthWrapper> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      return const Scaffold(body: ZLoading());
     }
 
     return _initialScreen ?? const LoginScreen();

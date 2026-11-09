@@ -7,6 +7,7 @@ import '../models/parent.dart' as app_parent;
 import '../models/student.dart';
 import '../models/user.dart' as app_user;
 import 'auth_storage_service.dart';
+import 'fast_read.dart';
 import 'firebase_service.dart';
 
 /// Application-level user roles. Kept in sync with the `role` field stored on
@@ -362,7 +363,7 @@ class AuthService {
 
     if (uid != null && uid.isNotEmpty) {
       try {
-        final doc = await _firestore.collection('users').doc(uid).get();
+        final doc = await FastRead.doc(_firestore.collection('users').doc(uid));
         if (doc.exists) {
           final data = doc.data() ?? {};
           if (data['isActive'] == false) return null;
@@ -412,7 +413,7 @@ class AuthService {
     final uid = _current?.uid;
     if (uid == null) return null;
     try {
-      final doc = await _firestore.collection('users').doc(uid).get();
+      final doc = await FastRead.doc(_firestore.collection('users').doc(uid));
       if (!doc.exists) return null;
       return app_user.AppUser.fromFirestore(doc.data() ?? {}, doc.id);
     } catch (_) {
