@@ -76,7 +76,7 @@ class DeviceHeartbeat {
 }
 
 class DeviceHeartbeatService {
-  static const String baseUrl = 'https://zenda.spura.app';
+  static const String baseUrl = 'https://zenda.shaka.rw';
   static const Duration freshnessWindow = Duration(seconds: 35);
   static const Duration requestTimeout = Duration(seconds: 8);
 
