@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'login_screen.dart'
+    show ZendaAuthShell, ZendaCardTitle, ZendaSubmitButton;
 import 'parent_dashboard_screen.dart';
 import '../services/firebase_service.dart';
 import '../models/student.dart';
-import '../utils/responsive_builder.dart';
-import '../widgets/theme/theme_switcher.dart';
+import '../theme/app_colors.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
 
 class ParentLoginScreen extends StatefulWidget {
   const ParentLoginScreen({super.key});
@@ -42,9 +45,7 @@ class _ParentLoginScreenState extends State<ParentLoginScreen> {
       if (students.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: const Text(
-              'No students found associated with this phone number.',
-            ),
+            content: Text('No ${T.v.l(T.v.members)} found'),
             backgroundColor: Theme.of(context).colorScheme.secondary,
           ),
         );
@@ -64,15 +65,15 @@ class _ParentLoginScreenState extends State<ParentLoginScreen> {
         ),
       );
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
       });
-
-      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Error: ${e.toString()}'),
-          backgroundColor: Theme.of(context).colorScheme.error,
+          // Failure = solid orange (red is for destructive actions only).
+          backgroundColor: AppColors.orangeAction,
         ),
       );
     }
@@ -80,124 +81,62 @@ class _ParentLoginScreenState extends State<ParentLoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // The vocabulary loads asynchronously at start-up; rebuild when it lands.
+    return ListenableBuilder(
+      listenable: T.instance,
+      builder: (context, _) => _buildShell(context),
+    );
+  }
+
+  Widget _buildShell(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: colorScheme.surfaceContainerLowest,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        foregroundColor: colorScheme.onSurface,
-        iconTheme: IconThemeData(color: colorScheme.onSurface),
-        actions: const [ThemeSwitcher(onAppBar: false)],
-      ),
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: context.screenPadding,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: context.isDesktop ? 500 : double.infinity,
-              ),
-              child: Form(
-                key: _formKey,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        color: colorScheme.primary,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.family_restroom,
-                        size: 48,
-                        color: colorScheme.onPrimary,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingXl),
-                    Text(
-                      'Parent Portal',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 28 : 32,
-                        fontWeight: FontWeight.bold,
-                        color: colorScheme.onSurface,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingSm),
-                    Text(
-                      'Enter your phone number to view your child\'s attendance',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 14 : 16,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    SizedBox(height: context.spacingXl),
-                    TextFormField(
-                      controller: _phoneController,
-                      keyboardType: TextInputType.phone,
-                      decoration: InputDecoration(
-                        labelText: 'Phone Number',
-                        hintText: '0781234567',
-                        prefixIcon: const Icon(Icons.phone),
-                        prefixText: '+250 ',
-                        prefixStyle: TextStyle(color: colorScheme.onSurface),
-                      ),
-                      validator: (value) {
-                        if (value == null || value.isEmpty) {
-                          return 'Please enter your phone number';
-                        }
-                        if (value.length < 9) {
-                          return 'Please enter a valid phone number';
-                        }
-                        return null;
-                      },
-                    ),
-                    SizedBox(height: context.spacingLg),
-                    ElevatedButton(
-                      onPressed: _isLoading ? null : _loginWithPhone,
-                      style: ElevatedButton.styleFrom(
-                        padding: EdgeInsets.symmetric(
-                          vertical: context.isMobile ? 16 : 18,
-                        ),
-                      ),
-                      child:
-                          _isLoading
-                              ? SizedBox(
-                                height: 20,
-                                width: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                    colorScheme.onPrimary,
-                                  ),
-                                ),
-                              )
-                              : Text(
-                                'Continue',
-                                style: TextStyle(
-                                  fontSize: context.isMobile ? 16 : 18,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                    ),
-                    SizedBox(height: context.spacingMd),
-                    Text(
-                      'Note: Use the phone number registered with the school',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: context.isMobile ? 12 : 14,
-                        color: colorScheme.outline,
-                      ),
-                    ),
-                  ],
+    return ZendaAuthShell(
+      lead: 'Your family,',
+      accent: 'safely',
+      tail: ' checked in.',
+      subtitle: '${T.v.contact} sign-in.',
+      card: Form(
+        key: _formKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ZendaCardTitle(title: 'Sign in'),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _phoneController,
+              keyboardType: TextInputType.phone,
+              style: AppTheme.mono(fontSize: 15, color: colorScheme.onSurface),
+              onFieldSubmitted: (_) {
+                if (!_isLoading) _loginWithPhone();
+              },
+              decoration: InputDecoration(
+                labelText: 'Phone number',
+                hintText: '0781234567',
+                prefixIcon: const Icon(Icons.phone_outlined, size: 20),
+                prefixText: '+250 ',
+                prefixStyle: AppTheme.mono(
+                  fontSize: 15,
+                  color: colorScheme.onSurfaceVariant,
                 ),
               ),
+              validator: (value) {
+                if (value == null || value.isEmpty) {
+                  return 'Required';
+                }
+                if (value.length < 9) {
+                  return 'Invalid phone number';
+                }
+                return null;
+              },
             ),
-          ),
+            const SizedBox(height: 16),
+            ZendaSubmitButton(
+              label: 'Continue',
+              loading: _isLoading,
+              onPressed: _loginWithPhone,
+            ),
+          ],
         ),
       ),
     );

@@ -25,6 +25,9 @@ class Worker {
   final String? fingerprintData;
   final String? fingerprintTimestamp;
   final bool isActive;
+
+  /// Has an app PIN (ID + PIN sign-in); read from `pinHash`.
+  final bool hasPin;
   final DateTime? createdAt;
 
   const Worker({
@@ -39,6 +42,7 @@ class Worker {
     this.fingerprintData,
     this.fingerprintTimestamp,
     this.isActive = true,
+    this.hasPin = false,
     this.createdAt,
   });
 
@@ -69,6 +73,7 @@ class Worker {
       fingerprintData: data['fingerprintData'],
       fingerprintTimestamp: data['fingerprintTimestamp'],
       isActive: data['isActive'] ?? true,
+      hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
       createdAt: _parseDate(data['createdAt']),
     );
   }
@@ -106,6 +111,7 @@ class Worker {
     String? fingerprintData,
     String? fingerprintTimestamp,
     bool? isActive,
+    bool? hasPin,
     DateTime? createdAt,
   }) {
     return Worker(
@@ -120,6 +126,7 @@ class Worker {
       fingerprintData: fingerprintData ?? this.fingerprintData,
       fingerprintTimestamp: fingerprintTimestamp ?? this.fingerprintTimestamp,
       isActive: isActive ?? this.isActive,
+      hasPin: hasPin ?? this.hasPin,
       createdAt: createdAt ?? this.createdAt,
     );
   }

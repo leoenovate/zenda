@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../widgets/z_loading.dart';
 import 'package:intl/intl.dart';
 
 import '../../models/class_group.dart';
@@ -11,7 +12,13 @@ import '../../models/teacher.dart';
 import '../../models/user.dart' as app_user;
 import '../../models/worker.dart';
 import '../../services/firebase_service.dart';
+import '../../services/shift_board_service.dart';
+import '../../theme/app_colors.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
+import 'shift_roster_screen.dart';
 
 class SessionsScreen extends StatefulWidget {
   final List<School> schools;
@@ -54,6 +61,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
   static final _dateFmt = DateFormat.yMMMd();
   static final _dateLongFmt = DateFormat('EEE, MMM d, y');
   static final _dateShortFmt = DateFormat('MMM d');
+  static final _monthFmt = DateFormat.yMMMM();
+  static final _weekdayFmt = DateFormat.E();
 
   bool _isLoading = true;
   List<Session> _sessions = [];
@@ -65,6 +74,14 @@ class _SessionsScreenState extends State<SessionsScreen> {
   String _searchQuery = '';
   String _schoolFilter = 'all';
 
+  /// 0 = all, 1 = active, 2 = closed (view-only filter over the loaded list).
+  int _statusFilter = 0;
+
+  /// Today's board per shift id, loaded lazily (first "Today" shift only).
+  final Map<String, ShiftBoard> _boards = {};
+  final Set<String> _boardsLoading = {};
+  final Set<String> _boardsFailed = {};
+
   @override
   void initState() {
     super.initState();
@@ -72,7 +89,6 @@ class _SessionsScreenState extends State<SessionsScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getSessions(),
@@ -91,15 +107,25 @@ class _SessionsScreenState extends State<SessionsScreen> {
         _roles = results[4] as List<Role>;
         _users = results[5] as List<app_user.AppUser>;
         _isLoading = false;
+        _boards.clear();
+        _boardsFailed.clear();
       });
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Error loading sessions: $e')));
+      ).showSnackBar(
+        SnackBar(content: Text('Load failed: $e')),
+      );
     }
   }
+
+  // Vocabulary shortcuts (lower-case, for running text).
+  String get _shift => T.v.l(T.v.shift);
+  String get _shifts => T.v.l(T.v.shifts);
+  String get _groups => T.v.l(T.v.groups);
+  String get _org => T.v.l(T.v.org);
 
   List<Session> get _filtered {
     return _sessions.where((s) {
@@ -129,14 +155,14 @@ class _SessionsScreenState extends State<SessionsScreen> {
     return [
       _RoleOption(
         key: 'teacher',
-        label: 'Teachers',
+        label: T.v.leads,
         assigneeKind: 'teacher',
         schoolId: schoolId,
         isBuiltIn: true,
       ),
       _RoleOption(
         key: 'admin',
-        label: 'Administrators',
+        label: T.v.admins,
         assigneeKind: 'admin',
         schoolId: schoolId,
         isBuiltIn: true,
@@ -150,7 +176,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
       ),
       _RoleOption(
         key: 'worker',
-        label: 'Workers',
+        label: T.v.workers,
         assigneeKind: 'worker',
         schoolId: schoolId,
         isBuiltIn: true,
@@ -270,313 +296,503 @@ class _SessionsScreenState extends State<SessionsScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const ZLoading();
     }
 
-    final filtered = _filtered;
+    final searched = _filtered;
+    final activeCount = searched.where((s) => s.isActive).length;
+    final closedCount = searched.length - activeCount;
+    final filtered = switch (_statusFilter) {
+      1 => searched.where((s) => s.isActive).toList(),
+      2 => searched.where((s) => !s.isActive).toList(),
+      _ => searched,
+    };
+    // Shifts happening today lead (tap = roster); the rest keep tap = edit.
+    final now = DateTime.now();
+    final today =
+        _statusFilter == 2
+            ? const <Session>[]
+            : ShiftBoardService.shiftsForToday(searched, now: now);
+    final rest = filtered.where((s) => !today.contains(s)).toList();
+
     return AdminListScaffold(
-      title: 'Sessions',
-      subtitle:
-          widget.showSchoolFilter
-              ? 'Daily class sessions and attendance windows'
-              : 'Class sessions and attendance windows for your school',
-      searchHint: 'Search by name, class, role or person...',
+      title: T.v.shifts,
+      subtitle: '',
+      searchHint: 'Search',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'New Session',
+      addButtonLabel: 'New $_shift',
       onAddPressed: () => _showFormDialog(),
-      listContent:
-          filtered.isEmpty
-              ? const AdminEmptyState(
-                icon: Icons.event_note_outlined,
-                message: 'No sessions found',
+      listContent: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_sessions.isNotEmpty) ...[
+            ZFilterChips(
+              labels: const ['All', 'Active', 'Closed'],
+              counts: [searched.length, activeCount, closedCount],
+              selected: _statusFilter,
+              onSelected: (i) => setState(() => _statusFilter = i),
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (today.isNotEmpty) ..._buildTodaySection(today, now),
+          if (filtered.isEmpty)
+            _buildEmpty()
+          else if (rest.isNotEmpty)
+            ..._buildMonthSections(rest),
+        ],
+      ),
+    );
+  }
+
+  /// Empty states teach the next step: create one, or widen the filter.
+  Widget _buildEmpty() {
+    if (_sessions.isEmpty) {
+      return ZEmpty(
+        icon: Icons.event_note_outlined,
+        title: 'No $_shifts yet',
+        action: ElevatedButton.icon(
+          onPressed: () => _showFormDialog(),
+          icon: const Icon(Icons.add, size: 18),
+          label: Text('New $_shift'),
+        ),
+      );
+    }
+    final canWiden = _statusFilter != 0 || _schoolFilter != 'all';
+    return ZEmpty(
+      icon: Icons.search_off_rounded,
+      title: 'No match',
+      action:
+          canWiden
+              ? OutlinedButton(
+                onPressed:
+                    () => setState(() {
+                      _statusFilter = 0;
+                      _schoolFilter = 'all';
+                    }),
+                child: const Text('Show all'),
               )
-              : AdminListCard(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: filtered.length,
-                  separatorBuilder:
-                      (_, __) => Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                  itemBuilder: (_, i) => _buildRow(filtered[i]),
+              : null,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Today
+  // ---------------------------------------------------------------------------
+
+  List<Widget> _buildTodaySection(List<Session> today, DateTime now) {
+    final first = today.first;
+    if (first.id != null &&
+        !_boards.containsKey(first.id) &&
+        !_boardsLoading.contains(first.id) &&
+        !_boardsFailed.contains(first.id)) {
+      _loadBoard(first);
+    }
+    return [
+      ZSectionTitle(
+        'Today',
+        trailing: Text(
+          DateFormat('EEE d MMM').format(now),
+          style: AppTheme.mono(fontSize: 12.5, color: zMeta(context)),
+        ),
+      ),
+      ZListCard(
+        children: [
+          for (var i = 0; i < today.length; i++)
+            KeyedSubtree(
+              key: ValueKey('today-${today[i].id ?? i}'),
+              child: _buildTodayRow(today[i], now, showCounts: i == 0),
+            ),
+        ],
+      ),
+      const SizedBox(height: 16),
+    ];
+  }
+
+  /// Loads today's board for [s] (counts line). Started from build, so no
+  /// setState until the data is back.
+  Future<void> _loadBoard(Session s) async {
+    final id = s.id!;
+    _boardsLoading.add(id);
+    try {
+      final b = await ShiftBoardService.load(s);
+      if (!mounted) return;
+      setState(() {
+        _boardsLoading.remove(id);
+        _boards[id] = b;
+      });
+    } catch (_) {
+      // Counts are optional: keep the row without them (no retry loop).
+      if (!mounted) return;
+      setState(() {
+        _boardsLoading.remove(id);
+        _boardsFailed.add(id);
+      });
+    }
+  }
+
+  Future<void> _openRoster(Session s) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder:
+            (_) => ShiftRosterScreen(
+              session: s,
+              onEditShift: () => _showFormDialog(session: s),
+            ),
+      ),
+    );
+    if (!mounted || s.id == null) return;
+    // Fresh counts after looking at the roster.
+    setState(() {
+      _boards.remove(s.id);
+      _boardsFailed.remove(s.id);
+    });
+  }
+
+  /// 0 = running now, 1 = later today, 2 = ended.
+  int _todayPhase(Session s, DateTime now) {
+    final t = s.effectiveTimesFor(now);
+    DateTime? at(String? v) {
+      final tod = _parseHHmm(v);
+      if (tod == null) return null;
+      return DateTime(now.year, now.month, now.day, tod.hour, tod.minute);
+    }
+
+    final start = at(t.startTime);
+    final end = at(t.endTime);
+    if (start != null && now.isBefore(start)) return 1;
+    if (end != null && !now.isBefore(end)) return 2;
+    return 0;
+  }
+
+  Widget _buildTodayRow(Session s, DateTime now, {required bool showCounts}) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final meta = zMeta(context);
+    final t = s.effectiveTimesFor(now);
+    final time =
+        t.startTime != null && t.endTime != null
+            ? '${t.startTime}–${t.endTime}'
+            : (t.startTime ?? '');
+    final (label, tone) = switch (_todayPhase(s, now)) {
+      0 => ('Now', ZTone.good),
+      1 => ('Later', ZTone.neutral),
+      _ => ('Ended', ZTone.neutral),
+    };
+
+    Widget? counts;
+    if (showCounts && s.id != null) {
+      final b = _boards[s.id];
+      if (b != null) {
+        final numStyle = AppTheme.mono(fontSize: 12.5, color: colorScheme.onSurface);
+        final warn = ZToneColors.of(context, ZTone.warn).fg;
+        counts = Text.rich(
+          TextSpan(
+            style: TextStyle(fontSize: 12.5, color: meta),
+            children: [
+              TextSpan(text: '${b.onSite}', style: numStyle),
+              const TextSpan(text: ' in  ·  '),
+              TextSpan(
+                text: '${b.late}',
+                style: b.late > 0 ? numStyle.copyWith(color: warn) : numStyle,
+              ),
+              TextSpan(
+                text: ' late',
+                style: b.late > 0 ? TextStyle(color: warn) : null,
+              ),
+              const TextSpan(text: '  ·  '),
+              TextSpan(
+                text: '${b.notIn}',
+                style:
+                    b.notIn > 0
+                        ? numStyle.copyWith(color: AppColors.orangeAction)
+                        : numStyle,
+              ),
+              TextSpan(
+                text: ' out',
+                style:
+                    b.notIn > 0
+                        ? const TextStyle(color: AppColors.orangeAction)
+                        : null,
+              ),
+            ],
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        );
+      } else if (_boardsLoading.contains(s.id)) {
+        // Placeholder bar while the counts load.
+        counts = Container(
+          width: 120,
+          height: 10,
+          margin: const EdgeInsets.only(top: 2),
+          decoration: BoxDecoration(
+            color: colorScheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(4),
+          ),
+        );
+      }
+    }
+
+    return _rowShell(
+      s,
+      date: now,
+      onTap: () => _openRoster(s),
+      line1: Text.rich(
+        TextSpan(
+          style: TextStyle(fontSize: 13, color: colorScheme.onSurfaceVariant),
+          children: [
+            if (time.isNotEmpty)
+              TextSpan(
+                text: time,
+                style: AppTheme.mono(
+                  fontSize: 12.5,
+                  color: colorScheme.onSurface,
                 ),
               ),
+            if (time.isNotEmpty) const TextSpan(text: '  ·  '),
+            TextSpan(text: _audienceSummary(s)),
+          ],
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      line2: counts,
+      tag: ZTag(label, tone: tone),
     );
+  }
+
+  /// Groups the (date-descending) list into consecutive month sections.
+  List<Widget> _buildMonthSections(List<Session> sessions) {
+    final groups = <MapEntry<String, List<Session>>>[];
+    for (final s in sessions) {
+      final label = _monthFmt.format(s.date);
+      if (groups.isEmpty || groups.last.key != label) {
+        groups.add(MapEntry(label, [s]));
+      } else {
+        groups.last.value.add(s);
+      }
+    }
+
+    final out = <Widget>[];
+    for (var i = 0; i < groups.length; i++) {
+      final g = groups[i];
+      if (i > 0) out.add(const SizedBox(height: 12));
+      out.add(ZSectionTitle(g.key, count: g.value.length));
+      out.add(
+        ZListCard(
+          children: [
+            for (final s in g.value)
+              KeyedSubtree(
+                key: ValueKey(s.id ?? '${s.date}-${s.name}'),
+                child: _buildRow(s),
+              ),
+          ],
+        ),
+      );
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------------------
   // List row
   // ---------------------------------------------------------------------------
 
-  IconData _iconForSession(Session s) {
-    if (s.attendees.isEmpty &&
-        s.audienceRoles.isEmpty &&
-        s.classIds.isNotEmpty) {
-      return Icons.school_outlined;
+  /// "Fri" for single-day sessions, "May 1 – May 3, 2026" for multi-day ones.
+  String _dayLabel(Session s) {
+    if (s.isMultiDay) {
+      return '${_dateShortFmt.format(s.date)} – ${_dateFmt.format(s.endDate)}';
     }
-    if (s.audienceRoles.length == 1 && s.attendees.isEmpty) {
-      return switch (s.audienceRoles.first.toLowerCase()) {
-        'teacher' => Icons.groups_2_outlined,
-        'admin' => Icons.admin_panel_settings_outlined,
-        'staff' => Icons.support_agent_outlined,
-        'worker' => Icons.engineering_outlined,
-        _ => Icons.badge_outlined,
-      };
-    }
-    if (s.attendees.isNotEmpty || s.audienceRoles.isNotEmpty) {
-      return Icons.groups_outlined;
-    }
-    return Icons.event_note_outlined;
+    return _weekdayFmt.format(s.date);
   }
 
-  String _scheduleLabel(Session s) {
-    final dateLabel =
-        s.isMultiDay
-            ? '${_dateShortFmt.format(s.date)} – ${_dateFmt.format(s.endDate)}'
-            : _dateFmt.format(s.date);
-    final timeLabel =
-        (s.startTime != null && s.endTime != null)
-            ? '${s.startTime}–${s.endTime}'
-            : (s.startTime ?? '');
-    if (timeLabel.isEmpty) return dateLabel;
-    return '$dateLabel · $timeLabel';
+  String _timeWindow(Session s) {
+    if (s.startTime != null && s.endTime != null) {
+      return '${s.startTime}–${s.endTime}';
+    }
+    return s.startTime ?? '';
   }
 
+  /// One shift row (any day): tap = edit, status tag, one overflow menu.
   Widget _buildRow(Session s) {
     final colorScheme = Theme.of(context).colorScheme;
-    final isMobile = MediaQuery.of(context).size.width < 650;
+    final showSchool = widget.showSchoolFilter && widget.schools.length > 1;
     final schoolName =
         widget.schools
             .firstWhere(
               (sc) => sc.id == s.schoolId,
-              orElse: () => const School(name: 'Unknown school'),
+              orElse: () => School(name: 'Unknown $_org'),
             )
             .name;
 
-    final statusColor = s.isActive ? Colors.green : Colors.grey;
-    final hasOnlyClasses =
-        s.classIds.isNotEmpty && s.audienceRoles.isEmpty && s.attendees.isEmpty;
-    final audienceColor =
-        hasOnlyClasses ? colorScheme.primary : colorScheme.tertiary;
-
-    final title =
-        (s.name != null && s.name!.trim().isNotEmpty)
-            ? s.name!.trim()
-            : _audienceSummary(s);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child:
-          isMobile
-              ? Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _sessionIcon(audienceColor, s),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _sessionText(
-                          colorScheme,
-                          title: title,
-                          subtitle: [
-                            if (widget.showSchoolFilter &&
-                                widget.schools.length > 1)
-                              schoolName,
-                            _scheduleLabel(s),
-                            if ((s.name != null && s.name!.trim().isNotEmpty))
-                              _audienceSummary(s),
-                          ].where((s) => s.isNotEmpty).join(' · '),
-                          subtitleMaxLines: 2,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (s.isRecurring) _recurrencePill(colorScheme, s),
-                      _statusPill(statusColor, s.isActive),
-                      if (s.isActive)
-                        IconButton(
-                          icon: const Icon(
-                            Icons.stop_circle,
-                            size: 20,
-                            color: Colors.orange,
-                          ),
-                          tooltip: 'End session',
-                          onPressed: () => _endSession(s),
-                        ),
-                      IconButton(
-                        icon: Icon(
-                          Icons.edit,
-                          size: 18,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                        tooltip: 'Edit session',
-                        onPressed: () => _showFormDialog(session: s),
-                      ),
-                      IconButton(
-                        icon: const Icon(
-                          Icons.delete_outline,
-                          size: 18,
-                          color: Colors.red,
-                        ),
-                        tooltip: 'Delete session',
-                        onPressed: () => _confirmDelete(s),
-                      ),
-                    ],
-                  ),
-                ],
-              )
-              : Row(
-                children: [
-                  _sessionIcon(audienceColor, s),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _sessionText(
-                      colorScheme,
-                      title: title,
-                      subtitle: [
-                        if (widget.showSchoolFilter &&
-                            widget.schools.length > 1)
-                          schoolName,
-                        _scheduleLabel(s),
-                        if ((s.name != null && s.name!.trim().isNotEmpty))
-                          _audienceSummary(s),
-                      ].where((s) => s.isNotEmpty).join(' · '),
-                    ),
-                  ),
-                  if (s.isRecurring)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: _recurrencePill(colorScheme, s),
-                    ),
-                  _statusPill(statusColor, s.isActive),
-                  if (s.isActive)
-                    IconButton(
-                      icon: const Icon(
-                        Icons.stop_circle,
-                        size: 20,
-                        color: Colors.orange,
-                      ),
-                      tooltip: 'End session',
-                      onPressed: () => _endSession(s),
-                    ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.edit,
-                      size: 18,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                    onPressed: () => _showFormDialog(session: s),
-                  ),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.delete_outline,
-                      size: 18,
-                      color: Colors.red,
-                    ),
-                    onPressed: () => _confirmDelete(s),
-                  ),
-                ],
-              ),
-    );
-  }
-
-  Widget _sessionIcon(Color color, Session s) {
-    return Container(
-      width: 40,
-      height: 40,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Icon(_iconForSession(s), color: color),
-    );
-  }
-
-  Widget _sessionText(
-    ColorScheme colorScheme, {
-    required String title,
-    required String subtitle,
-    int subtitleMaxLines = 1,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: TextStyle(
-            color: colorScheme.onSurface,
-            fontWeight: FontWeight.w600,
-            fontSize: 14,
+    final time = _timeWindow(s);
+    final overrideCount =
+        s.dateOverrides.where((o) => o.hasCustomization).length;
+    // Line 1: [org ·] [date range ·] 06:00–14:00 [· Daily] [· 2 custom days]
+    final parts = <InlineSpan>[
+      if (showSchool) TextSpan(text: schoolName),
+      if (s.isMultiDay || time.isEmpty) TextSpan(text: _dayLabel(s)),
+      if (time.isNotEmpty)
+        TextSpan(
+          text: time,
+          style: AppTheme.mono(
+            fontSize: 12.5,
+            color:
+                s.isActive
+                    ? colorScheme.onSurface
+                    : colorScheme.onSurfaceVariant,
           ),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
         ),
-        const SizedBox(height: 2),
-        Text(
-          subtitle,
-          style: TextStyle(color: colorScheme.onSurfaceVariant, fontSize: 12),
-          maxLines: subtitleMaxLines,
-          overflow: TextOverflow.ellipsis,
+      if (s.isRecurring && _recurrenceLabel(s.recurrence).trim().isNotEmpty)
+        TextSpan(text: _recurrenceLabel(s.recurrence)),
+      if (overrideCount > 0)
+        TextSpan(
+          text: '$overrideCount custom ${overrideCount == 1 ? 'day' : 'days'}',
         ),
-      ],
-    );
-  }
-
-  Widget _recurrencePill(ColorScheme colorScheme, Session s) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: colorScheme.primary.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+    ];
+    final line1 = Text.rich(
+      TextSpan(
+        style: TextStyle(fontSize: 13, color: colorScheme.onSurfaceVariant),
         children: [
-          Icon(Icons.repeat, size: 12, color: colorScheme.primary),
-          const SizedBox(width: 4),
-          Text(
-            _recurrenceLabel(s.recurrence),
-            style: TextStyle(
-              color: colorScheme.primary,
-              fontWeight: FontWeight.w600,
-              fontSize: 11,
-            ),
-          ),
+          for (var i = 0; i < parts.length; i++) ...[
+            if (i > 0) const TextSpan(text: '  ·  '),
+            parts[i],
+          ],
         ],
       ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+
+    final hasName = s.name != null && s.name!.trim().isNotEmpty;
+    return _rowShell(
+      s,
+      date: s.date,
+      onTap: () => _showFormDialog(session: s),
+      line1: line1,
+      line2:
+          hasName
+              ? Text(
+                _audienceSummary(s),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, color: zMeta(context)),
+              )
+              : null,
+      tag: ZTag(
+        s.isActive ? 'Active' : 'Closed',
+        tone: s.isActive ? ZTone.good : ZTone.neutral,
+      ),
     );
   }
 
-  Widget _statusPill(Color color, bool isActive) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Text(
-        isActive ? 'ACTIVE' : 'ENDED',
-        style: TextStyle(
-          color: color,
-          fontWeight: FontWeight.bold,
-          fontSize: 11,
+  /// Shared row layout: date block · title / meta lines · tag · overflow.
+  Widget _rowShell(
+    Session s, {
+    required DateTime date,
+    required VoidCallback onTap,
+    required Widget line1,
+    Widget? line2,
+    required Widget tag,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final hasName = s.name != null && s.name!.trim().isNotEmpty;
+    final title = hasName ? s.name!.trim() : _audienceSummary(s);
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 4, 10),
+        child: Row(
+          children: [
+            ZDateBox(date),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.1,
+                      color:
+                          s.isActive
+                              ? colorScheme.onSurface
+                              : colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  line1,
+                  if (line2 != null) ...[const SizedBox(height: 3), line2],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            tag,
+            _rowMenu(s),
+          ],
         ),
       ),
+    );
+  }
+
+  /// One overflow menu per row (no rows of unlabeled icons).
+  Widget _rowMenu(Session s) {
+    final colorScheme = Theme.of(context).colorScheme;
+    Widget item(IconData icon, String label, {bool danger = false}) {
+      final c = danger ? colorScheme.error : colorScheme.onSurface;
+      return Row(
+        children: [
+          Icon(
+            icon,
+            size: 18,
+            color: danger ? colorScheme.error : colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 12),
+          Text(label, style: TextStyle(color: c)),
+        ],
+      );
+    }
+
+    return PopupMenuButton<String>(
+      tooltip: 'More',
+      icon: Icon(Icons.more_vert_rounded, color: colorScheme.onSurfaceVariant),
+      onSelected: (v) {
+        switch (v) {
+          case 'end':
+            _endSession(s);
+            break;
+          case 'edit':
+            _showFormDialog(session: s);
+            break;
+          case 'delete':
+            _confirmDelete(s);
+            break;
+        }
+      },
+      itemBuilder:
+          (_) => [
+            PopupMenuItem(
+              value: 'edit',
+              child: item(Icons.edit_outlined, 'Edit'),
+            ),
+            if (s.isActive)
+              PopupMenuItem(
+                value: 'end',
+                child: item(Icons.stop_circle_outlined, 'End'),
+              ),
+            PopupMenuItem(
+              value: 'delete',
+              child: item(Icons.delete_outline_rounded, 'Delete', danger: true),
+            ),
+          ],
     );
   }
 
@@ -595,7 +811,25 @@ class _SessionsScreenState extends State<SessionsScreen> {
     }
   }
 
+  /// On-screen role name (follows the organisation vocabulary).
   String _roleDisplayName(String key) {
+    switch (key.toLowerCase()) {
+      case 'teacher':
+        return T.v.leads;
+      case 'admin':
+        return T.v.admins;
+      case 'staff':
+        return 'Staff';
+      case 'worker':
+        return T.v.workers;
+      default:
+        return key;
+    }
+  }
+
+  /// Role name as stored in the persisted `audienceLabel` (kept unchanged
+  /// so the saved data does not depend on the current vocabulary).
+  String _roleStoredName(String key) {
     switch (key.toLowerCase()) {
       case 'teacher':
         return 'Teachers';
@@ -617,11 +851,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
 
     if (s.classIds.isNotEmpty) {
       if (s.classNames.length == 1) {
-        parts.add('Class: ${s.classNames.first}');
+        parts.add(s.classNames.first);
       } else if (s.classNames.length > 1) {
-        parts.add('${s.classNames.length} classes');
+        parts.add('${s.classNames.length} $_groups');
       } else {
-        parts.add('${s.classIds.length} classes');
+        parts.add('${s.classIds.length} $_groups');
       }
     }
 
@@ -630,7 +864,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
       if (names.length <= 2) {
         parts.add('All ${names.join(', ')}');
       } else {
-        parts.add('${names.length} role groups');
+        parts.add('${names.length} roles');
       }
     }
 
@@ -715,12 +949,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
     required BuildContext context,
     required IconData icon,
     required String title,
-    required String subtitle,
     required Widget child,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainer.withValues(alpha: 0.55),
         border: Border.all(color: colorScheme.outlineVariant),
@@ -730,44 +963,23 @@ class _SessionsScreenState extends State<SessionsScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: colorScheme.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(icon, color: colorScheme.primary, size: 20),
-              ),
-              const SizedBox(width: 12),
+              ZIconBox(icon, size: 32),
+              const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: TextStyle(
-                        color: colorScheme.onSurface,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 15,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: TextStyle(
-                        color: colorScheme.onSurfaceVariant,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    color: colorScheme.onSurface,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
           child,
         ],
       ),
@@ -858,7 +1070,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 ),
                 contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                 title: Text(
-                  isEdit ? 'Edit Session' : 'New Session',
+                  isEdit ? 'Edit $_shift' : 'New $_shift',
                   style: TextStyle(color: colorScheme.onSurface),
                 ),
                 content: SizedBox(
@@ -872,7 +1084,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                           DropdownButtonFormField<String?>(
                             value: schoolId,
                             decoration: adminInputDecoration(
-                              'School',
+                              T.v.org,
                               required: true,
                             ),
                             dropdownColor: colorScheme.surface,
@@ -894,7 +1106,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                   selectedAttendees.clear();
                                 }),
                           ),
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 12),
                         ],
 
                         // ----------------------------------------------------
@@ -904,17 +1116,15 @@ class _SessionsScreenState extends State<SessionsScreen> {
                           context: dialogCtx,
                           icon: Icons.label_outline,
                           title: 'Name',
-                          subtitle:
-                              'Optional title shown in lists and reports.',
                           child: TextField(
                             controller: nameController,
                             style: TextStyle(color: colorScheme.onSurface),
                             decoration: adminInputDecoration(
-                              'Session name (e.g. Weekly staff meeting)',
+                              '${T.v.shift} name',
                             ),
                           ),
                         ),
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 12),
 
                         // ----------------------------------------------------
                         // Schedule
@@ -923,27 +1133,17 @@ class _SessionsScreenState extends State<SessionsScreen> {
                           context: dialogCtx,
                           icon: Icons.schedule_outlined,
                           title: 'Schedule',
-                          subtitle: 'Set when this attendance window is open.',
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 value: isMultiDay,
-                                activeColor: colorScheme.primary,
+                                activeThumbColor: colorScheme.primary,
                                 title: Text(
-                                  'Spans multiple days',
+                                  'Multi-day',
                                   style: TextStyle(
                                     color: colorScheme.onSurface,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  isMultiDay
-                                      ? 'Pick a start and end date+time.'
-                                      : 'Single-day session.',
-                                  style: TextStyle(
-                                    color: colorScheme.onSurfaceVariant,
-                                    fontSize: 12,
                                   ),
                                 ),
                                 onChanged:
@@ -967,7 +1167,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                       }
                                     }),
                               ),
-                              const SizedBox(height: 8),
+                              const SizedBox(height: 6),
                               if (!isMultiDay) ...[
                                 _scheduleTile(
                                   context: dialogCtx,
@@ -980,7 +1180,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                       initialDate: startDate,
                                       firstDate: DateTime(2020),
                                       lastDate: DateTime(2100),
-                                      helpText: 'Select session date',
+                                      helpText: 'Select date',
                                     );
                                     if (d != null) {
                                       setStateDialog(() {
@@ -1002,7 +1202,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     label: 'Starts at',
                                     value:
                                         startTimeOfDay == null
-                                            ? 'Pick a time'
+                                            ? 'Not set'
                                             : startTimeOfDay!.format(dialogCtx),
                                     onTap: () async {
                                       final t = await _pickTime(
@@ -1010,7 +1210,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                         initial:
                                             startTimeOfDay ??
                                             const TimeOfDay(hour: 8, minute: 0),
-                                        helpText: 'Session start time',
+                                        helpText: 'Start time',
                                       );
                                       if (t != null) {
                                         setStateDialog(
@@ -1031,7 +1231,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     label: 'Ends at',
                                     value:
                                         endTimeOfDay == null
-                                            ? 'Pick a time'
+                                            ? 'Not set'
                                             : endTimeOfDay!.format(dialogCtx),
                                     onTap: () async {
                                       final t = await _pickTime(
@@ -1042,7 +1242,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                               hour: 17,
                                               minute: 0,
                                             ),
-                                        helpText: 'Session end time',
+                                        helpText: 'End time',
                                       );
                                       if (t != null) {
                                         setStateDialog(() => endTimeOfDay = t);
@@ -1068,7 +1268,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                       initial: startDate,
                                       firstDate: DateTime(2020),
                                       lastDate: DateTime(2100),
-                                      helpText: 'Session start',
+                                      helpText: '${T.v.shift} start',
                                     );
                                     if (d != null) {
                                       setStateDialog(() {
@@ -1103,7 +1303,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                               ),
                                       firstDate: startDate,
                                       lastDate: DateTime(2100),
-                                      helpText: 'Session end',
+                                      helpText: '${T.v.shift} end',
                                     );
                                     if (d != null) {
                                       setStateDialog(() {
@@ -1121,7 +1321,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                               _scheduleTile(
                                 context: dialogCtx,
                                 icon: Icons.timer_outlined,
-                                label: 'Late threshold',
+                                label: 'Late after',
                                 value:
                                     lateTimeOfDay == null
                                         ? 'Optional'
@@ -1133,7 +1333,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                         lateTimeOfDay ??
                                         startTimeOfDay ??
                                         const TimeOfDay(hour: 9, minute: 0),
-                                    helpText: 'Mark as late after this time',
+                                    helpText: 'Late after',
                                   );
                                   if (t != null) {
                                     setStateDialog(() => lateTimeOfDay = t);
@@ -1146,7 +1346,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                           () => lateTimeOfDay = null,
                                         ),
                               ),
-                              const SizedBox(height: 16),
+                              const SizedBox(height: 12),
                               DropdownButtonFormField<String>(
                                 value: recurrence,
                                 decoration: adminInputDecoration('Repeats'),
@@ -1180,7 +1380,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     ),
                               ),
                               if (isMultiDay || recurrence != 'none') ...[
-                                const SizedBox(height: 16),
+                                const SizedBox(height: 12),
                                 _customizationPanel(
                                   dialogCtx: dialogCtx,
                                   startDate: startDate,
@@ -1214,7 +1414,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 12),
 
                         // ----------------------------------------------------
                         // Attendees
@@ -1223,8 +1423,6 @@ class _SessionsScreenState extends State<SessionsScreen> {
                           context: dialogCtx,
                           icon: Icons.how_to_reg_outlined,
                           title: 'Attendees',
-                          subtitle:
-                              'Mix classes, whole roles, and individuals as needed.',
                           child: _attendeesSection(
                             dialogCtx: dialogCtx,
                             schoolId: schoolId,
@@ -1246,11 +1444,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
                             setStateDialog: setStateDialog,
                           ),
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 6),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           value: isActive,
-                          activeColor: colorScheme.primary,
+                          activeThumbColor: colorScheme.primary,
                           title: Text(
                             'Active',
                             style: TextStyle(color: colorScheme.onSurface),
@@ -1275,15 +1473,13 @@ class _SessionsScreenState extends State<SessionsScreen> {
                             ? null
                             : () async {
                               if (schoolId == null) {
-                                _snack('School is required');
+                                _snack('${T.v.org} required');
                                 return;
                               }
                               if (selectedClassIds.isEmpty &&
                                   selectedRoles.isEmpty &&
                                   selectedAttendees.isEmpty) {
-                                _snack(
-                                  'Add at least one class, role, or person to the audience',
-                                );
+                                _snack('Pick who attends');
                                 return;
                               }
                               if (isMultiDay && !endDate.isAfter(startDate)) {
@@ -1322,8 +1518,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                 Navigator.pop(dialogCtx);
                                 _snack(
                                   isEdit
-                                      ? 'Session updated'
-                                      : 'Session created',
+                                      ? '${T.v.shift} updated'
+                                      : '${T.v.shift} created',
                                 );
                                 await _load();
                                 widget.onDataChanged?.call();
@@ -1332,12 +1528,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                 _snack('Error: $e');
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: Text(
-                      isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Create'),
+                      isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Create'),
                     ),
                   ),
                 ],
@@ -1510,7 +1702,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
       parts.add('${classNames.length} classes');
     }
     if (audienceRoles.isNotEmpty) {
-      final names = audienceRoles.map(_roleDisplayName).toList();
+      final names = audienceRoles.map(_roleStoredName).toList();
       if (names.length <= 2) {
         parts.add('All ${names.join(', ')}');
       } else {
@@ -1653,11 +1845,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
       classChips.add(
         InputChip(
           avatar: Icon(
-            Icons.school_outlined,
+            Icons.group_work_outlined,
             size: 16,
-            color: colorScheme.primary,
+            color: colorScheme.onSurfaceVariant,
           ),
-          label: Text(cls.name.isEmpty ? 'Class' : cls.name),
+          label: Text(cls.name.isEmpty ? T.v.group : cls.name),
           onDeleted: () => setStateDialog(() => selectedClassIds.remove(id)),
         ),
       );
@@ -1670,7 +1862,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
           avatar: Icon(
             Icons.badge_outlined,
             size: 16,
-            color: colorScheme.tertiary,
+            color: colorScheme.onSurfaceVariant,
           ),
           label: Text('All ${_roleDisplayName(key)}'),
           onDeleted: () => setStateDialog(() => selectedRoles.remove(key)),
@@ -1686,7 +1878,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
           avatar: Icon(
             _iconForKind(a.kind),
             size: 16,
-            color: colorScheme.secondary,
+            color: colorScheme.onSurfaceVariant,
           ),
           label: Text(a.name),
           onDeleted:
@@ -1709,10 +1901,9 @@ class _SessionsScreenState extends State<SessionsScreen> {
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: Text(
-              'No audience selected yet.',
+              'None yet',
               style: TextStyle(
                 color: colorScheme.onSurfaceVariant,
-                fontStyle: FontStyle.italic,
                 fontSize: 12,
               ),
             ),
@@ -1723,7 +1914,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
           children: [
             Expanded(
               child: Text(
-                'Classes',
+                T.v.groups,
                 style: TextStyle(
                   color: colorScheme.onSurfaceVariant,
                   fontSize: 12,
@@ -1749,14 +1940,13 @@ class _SessionsScreenState extends State<SessionsScreen> {
               icon: const Icon(Icons.add, size: 16),
               label: Text(
                 selectedClassIds.isEmpty
-                    ? 'Add classes'
-                    : 'Edit ${selectedClassIds.length} '
-                        '${selectedClassIds.length == 1 ? 'class' : 'classes'}',
+                    ? 'Add'
+                    : 'Edit (${selectedClassIds.length})',
               ),
             ),
           ],
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
 
         // Add by role
         Text(
@@ -1770,7 +1960,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
         const SizedBox(height: 8),
         if (roleOptions.isEmpty)
           Text(
-            'Pick a school to see available roles.',
+            'Pick a $_org first',
             style: TextStyle(color: colorScheme.onSurfaceVariant),
           )
         else
@@ -1787,7 +1977,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   avatar: Icon(
                     _iconForKind(role.assigneeKind),
                     size: 16,
-                    color: colorScheme.tertiary,
+                    color: colorScheme.onSurfaceVariant,
                   ),
                   selected: selectedRoles.contains(role.key),
                   onSelected:
@@ -1801,7 +1991,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 ),
             ],
           ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
 
         // Add individuals (collapsible)
         Row(
@@ -1825,7 +2015,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                     : Icons.keyboard_arrow_down,
                 size: 18,
               ),
-              label: Text(showIndividualPicker ? 'Hide picker' : 'Show picker'),
+              label: Text(showIndividualPicker ? 'Hide' : 'Show'),
             ),
           ],
         ),
@@ -1895,23 +2085,20 @@ class _SessionsScreenState extends State<SessionsScreen> {
           TextField(
             decoration: InputDecoration(
               isDense: true,
-              hintText: 'Search people by name…',
-              prefixIcon: const Icon(Icons.search, size: 18),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
+              hintText: 'Search',
+              prefixIcon: const Icon(Icons.search_rounded, size: 18),
             ),
             onChanged: onIndividualSearchChanged,
           ),
           const SizedBox(height: 12),
           if (filteredGroups.isEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 24),
+              padding: const EdgeInsets.symmetric(vertical: 16),
               child: Center(
                 child: Text(
                   q.isEmpty
-                      ? 'No people available in this school.'
-                      : 'No people match "$individualSearch".',
+                      ? 'No people'
+                      : 'No matches',
                   style: TextStyle(color: colorScheme.onSurfaceVariant),
                 ),
               ),
@@ -1960,7 +2147,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
     return Container(
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainer.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1972,7 +2159,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 Icon(
                   _iconForKind(option.assigneeKind),
                   size: 16,
-                  color: colorScheme.tertiary,
+                  color: colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -2000,7 +2187,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                       }),
                 ),
                 Text(
-                  'Select all',
+                  'All',
                   style: TextStyle(
                     color: colorScheme.onSurfaceVariant,
                     fontSize: 12,
@@ -2061,19 +2248,19 @@ class _SessionsScreenState extends State<SessionsScreen> {
               return AlertDialog(
                 backgroundColor: colorScheme.surface,
                 title: Text(
-                  'Pick classes',
+                  'Pick $_groups',
                   style: TextStyle(color: colorScheme.onSurface),
                 ),
                 content: SizedBox(
                   width: 420,
-                  height: 480,
+                  height: 440,
                   child: Column(
                     children: [
                       TextField(
                         autofocus: true,
-                        decoration: const InputDecoration(
-                          hintText: 'Search classes…',
-                          prefixIcon: Icon(Icons.search),
+                        decoration: InputDecoration(
+                          hintText: 'Search',
+                          prefixIcon: const Icon(Icons.search),
                         ),
                         onChanged: (v) => setInner(() => search = v.trim()),
                       ),
@@ -2083,7 +2270,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                             filtered.isEmpty
                                 ? Center(
                                   child: Text(
-                                    'No matching classes',
+                                    'No matches',
                                     style: TextStyle(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
@@ -2121,7 +2308,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                       ),
                                       subtitle: Text(
                                         '${c.studentIds.length} '
-                                        '${c.studentIds.length == 1 ? 'student' : 'students'}',
+                                        '${T.v.l(c.studentIds.length == 1 ? T.v.member : T.v.members)}',
                                         style: TextStyle(
                                           color: colorScheme.onSurfaceVariant,
                                           fontSize: 12,
@@ -2154,10 +2341,6 @@ class _SessionsScreenState extends State<SessionsScreen> {
                       onApply(localSelected);
                       Navigator.pop(innerCtx);
                     },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: const Text('Apply'),
                   ),
                 ],
@@ -2178,11 +2361,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'End Session',
+              'End this $_shift?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Mark this session as ended? Attendance recording will stop.',
+              'Check-ins will stop.',
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -2203,17 +2386,13 @@ class _SessionsScreenState extends State<SessionsScreen> {
                     await FirebaseService.endSession(s.id!);
                     if (!mounted) return;
                     Navigator.pop(dialogCtx);
-                    _snack('Session ended');
+                    _snack('${T.v.shift} ended');
                     await _load();
                     widget.onDataChanged?.call();
                   } catch (e) {
                     _snack('Error: $e');
                   }
                 },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.orange,
-                  foregroundColor: Colors.white,
-                ),
                 child: const Text('End'),
               ),
             ],
@@ -2228,11 +2407,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Delete Session',
+              'Delete this $_shift?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Delete this session? This action cannot be undone.',
+              "This can't be undone.",
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -2253,7 +2432,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                     await FirebaseService.deleteSession(s.id!);
                     if (!mounted) return;
                     Navigator.pop(dialogCtx);
-                    _snack('Session deleted');
+                    _snack('${T.v.shift} deleted');
                     await _load();
                     widget.onDataChanged?.call();
                   } catch (e) {
@@ -2261,8 +2440,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(dialogCtx).colorScheme.error,
+                  foregroundColor: Theme.of(dialogCtx).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),
@@ -2376,14 +2555,14 @@ class _SessionsScreenState extends State<SessionsScreen> {
       decoration: BoxDecoration(
         color: colorScheme.surface,
         border: Border.all(color: colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(16),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           InkWell(
             onTap: () => onToggleShow(!show),
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(16),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               child: Row(
@@ -2391,7 +2570,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   Icon(
                     Icons.calendar_month_outlined,
                     size: 18,
-                    color: colorScheme.primary,
+                    color: colorScheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -2399,7 +2578,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Customize specific days',
+                          'Custom days',
                           style: TextStyle(
                             color: colorScheme.onSurface,
                             fontWeight: FontWeight.w600,
@@ -2408,13 +2587,9 @@ class _SessionsScreenState extends State<SessionsScreen> {
                         const SizedBox(height: 2),
                         Text(
                           [
-                            '${occurrenceKeys.length} '
-                                '${occurrenceKeys.length == 1 ? 'occurrence' : 'occurrences'} this month',
+                            '${occurrenceKeys.length} this month',
                             if (skipped > 0) '$skipped skipped' else null,
-                            if (tweaked > 0)
-                              '$tweaked with custom times'
-                            else
-                              null,
+                            if (tweaked > 0) '$tweaked custom' else null,
                           ].whereType<String>().join(' · '),
                           style: TextStyle(
                             color: colorScheme.onSurfaceVariant,
@@ -2536,14 +2711,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
             ),
           ],
         ),
-        if (recurrence != 'none' && recurrence.isNotEmpty) ...[
-          Text(
-            'Navigate months to customize future ${_recurrenceLabel(recurrence).toLowerCase()} occurrences.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: colorScheme.onSurfaceVariant, fontSize: 12),
-          ),
-          const SizedBox(height: 8),
-        ],
+
         if (calendarMonth.year != startDate.year ||
             calendarMonth.month != startDate.month)
           Align(
@@ -2553,7 +2721,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   () =>
                       onMonthChanged(DateTime(startDate.year, startDate.month)),
               icon: const Icon(Icons.today, size: 16),
-              label: const Text('Jump to start'),
+              label: const Text('Start month'),
             ),
           ),
         const SizedBox(height: 8),
@@ -2576,16 +2744,24 @@ class _SessionsScreenState extends State<SessionsScreen> {
           ],
         ),
         const SizedBox(height: 4),
-        GridView.count(
-          crossAxisCount: 7,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          mainAxisSpacing: 4,
-          crossAxisSpacing: 4,
-          childAspectRatio: 1,
-          children: cells,
+        // Cells are capped at 44px tall (min 34px tap target) so the month
+        // grid stays short on wide dialogs instead of growing square cells.
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cellW = (constraints.maxWidth - 6 * 4) / 7;
+            final cellH = cellW.clamp(34.0, 44.0);
+            return GridView.count(
+              crossAxisCount: 7,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 4,
+              crossAxisSpacing: 4,
+              childAspectRatio: cellW > 0 ? cellW / cellH : 1,
+              children: cells,
+            );
+          },
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         _calendarLegend(dialogCtx),
       ],
     );
@@ -2614,20 +2790,24 @@ class _SessionsScreenState extends State<SessionsScreen> {
             (ov.endTime?.isNotEmpty ?? false) ||
             (ov.lateTime?.isNotEmpty ?? false));
 
-    Color bg;
+    // Single-hue: shift day = grey, custom times = orange tint,
+    // skipped = solid orange (same as "not in").
+    Color? bg;
     Color fg;
     if (!isOccurrence) {
-      bg = Colors.transparent;
+      bg = null;
       fg = colorScheme.onSurface.withValues(alpha: 0.35);
     } else if (excluded) {
-      bg = colorScheme.errorContainer.withValues(alpha: 0.6);
-      fg = colorScheme.onErrorContainer;
+      final t = ZToneColors.of(dialogCtx, ZTone.bad);
+      bg = t.bg;
+      fg = t.fg;
     } else if (hasTimeOverride) {
-      bg = colorScheme.tertiaryContainer.withValues(alpha: 0.7);
-      fg = colorScheme.onTertiaryContainer;
+      final t = ZToneColors.of(dialogCtx, ZTone.warn);
+      bg = t.bg;
+      fg = t.fg;
     } else {
-      bg = colorScheme.primaryContainer.withValues(alpha: 0.5);
-      fg = colorScheme.onPrimaryContainer;
+      bg = colorScheme.surfaceContainer;
+      fg = colorScheme.onSurface;
     }
 
     return Tooltip(
@@ -2637,10 +2817,10 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   ? 'Skipped'
                   : (hasTimeOverride
                       ? 'Custom times for this day'
-                      : 'Default session day'))
-              : 'Not a session day',
+                      : 'Default $_shift day'))
+              : 'Not a $_shift day',
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         onTap:
             !isOccurrence
                 ? null
@@ -2656,7 +2836,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
         child: Container(
           decoration: BoxDecoration(
             color: bg,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: colorScheme.outlineVariant.withValues(alpha: 0.6),
             ),
@@ -2680,7 +2860,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                     width: 6,
                     height: 6,
                     decoration: BoxDecoration(
-                      color: colorScheme.tertiary,
+                      color: fg,
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -2725,15 +2905,9 @@ class _SessionsScreenState extends State<SessionsScreen> {
       spacing: 4,
       runSpacing: 4,
       children: [
-        swatch(
-          colorScheme.primaryContainer.withValues(alpha: 0.5),
-          'Session day',
-        ),
-        swatch(
-          colorScheme.tertiaryContainer.withValues(alpha: 0.7),
-          'Custom times',
-        ),
-        swatch(colorScheme.errorContainer.withValues(alpha: 0.6), 'Skipped'),
+        swatch(colorScheme.surfaceContainer, '${T.v.shift} day'),
+        swatch(ZToneColors.of(ctx, ZTone.warn).bg, 'Custom times'),
+        swatch(ZToneColors.of(ctx, ZTone.bad).bg, 'Skipped'),
       ],
     );
   }
@@ -2766,7 +2940,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
               String fmt(TimeOfDay? ov, TimeOfDay? base) {
                 if (ov != null) return '${ov.format(innerCtx)} (custom)';
                 if (base != null) return '${base.format(innerCtx)} (default)';
-                return 'Pick a time';
+                return 'Not set';
               }
 
               return AlertDialog(
@@ -2785,17 +2959,10 @@ class _SessionsScreenState extends State<SessionsScreen> {
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           value: skip,
-                          activeColor: colorScheme.error,
+                          activeThumbColor: colorScheme.primary,
                           title: Text(
-                            'Skip this day',
+                            'Skip day',
                             style: TextStyle(color: colorScheme.onSurface),
-                          ),
-                          subtitle: Text(
-                            'No attendance window will be opened.',
-                            style: TextStyle(
-                              color: colorScheme.onSurfaceVariant,
-                              fontSize: 12,
-                            ),
                           ),
                           onChanged: (v) => setInner(() => skip = v),
                         ),
@@ -2813,7 +2980,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     startOv ??
                                     baseStart ??
                                     const TimeOfDay(hour: 8, minute: 0),
-                                helpText: 'Start time for this day',
+                                helpText: 'Start time',
                               );
                               if (t != null) setInner(() => startOv = t);
                             },
@@ -2835,7 +3002,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     endOv ??
                                     baseEnd ??
                                     const TimeOfDay(hour: 17, minute: 0),
-                                helpText: 'End time for this day',
+                                helpText: 'End time',
                               );
                               if (t != null) setInner(() => endOv = t);
                             },
@@ -2848,7 +3015,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                           _scheduleTile(
                             context: innerCtx,
                             icon: Icons.timer_outlined,
-                            label: 'Late threshold',
+                            label: 'Late after',
                             value: fmt(lateOv, baseLate),
                             onTap: () async {
                               final t = await _pickTime(
@@ -2857,7 +3024,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                                     lateOv ??
                                     baseLate ??
                                     const TimeOfDay(hour: 9, minute: 0),
-                                helpText: 'Late threshold for this day',
+                                helpText: 'Late after',
                               );
                               if (t != null) setInner(() => lateOv = t);
                             },
@@ -2881,7 +3048,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                     style: TextButton.styleFrom(
                       foregroundColor: colorScheme.onSurfaceVariant,
                     ),
-                    child: const Text('Reset to default'),
+                    child: const Text('Reset'),
                   ),
                   TextButton(
                     onPressed: () => Navigator.pop(innerCtx),
@@ -2902,10 +3069,6 @@ class _SessionsScreenState extends State<SessionsScreen> {
                       onSave(next.hasCustomization ? next : null);
                       Navigator.pop(innerCtx);
                     },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: const Text('Save'),
                   ),
                 ],

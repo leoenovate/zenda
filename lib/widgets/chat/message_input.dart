@@ -1,10 +1,11 @@
-﻿import 'dart:io';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../services/firebase_service.dart';
 import '../../models/message.dart';
+import '../../theme/app_colors.dart';
 import '../../utils/responsive_builder.dart';
 
 class MessageInput extends StatefulWidget {
@@ -14,12 +15,12 @@ class MessageInput extends StatefulWidget {
   final Function()? onMessageSent;
 
   const MessageInput({
-    Key? key,
+    super.key,
     required this.studentId,
     required this.sender,
     required this.senderName,
     this.onMessageSent,
-  }) : super(key: key);
+  });
 
   @override
   State<MessageInput> createState() => _MessageInputState();
@@ -60,7 +61,7 @@ class _MessageInputState extends State<MessageInput> {
   Future<void> _sendMessage() async {
     if (_isUploadingAttachment) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please wait for the attachment to finish uploading')),
+        const SnackBar(content: Text('Still uploading…')),
       );
       return;
     }
@@ -79,7 +80,8 @@ class _MessageInputState extends State<MessageInput> {
         senderName: widget.senderName,
         attachmentUrl: _attachmentUrl,
       );
-      
+      if (!mounted) return;
+
       _controller.clear();
       setState(() {
         _attachmentPath = null;
@@ -91,10 +93,12 @@ class _MessageInputState extends State<MessageInput> {
         widget.onMessageSent!();
       }
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to send message: $e'),
-          backgroundColor: Colors.red,
+          content: Text('Not sent: $e'),
+          // Failure = solid orange (red is for destructive actions only).
+          backgroundColor: AppColors.orangeAction,
         ),
       );
     } finally {
@@ -157,8 +161,9 @@ class _MessageInputState extends State<MessageInput> {
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to attach image: $e'),
-          backgroundColor: Colors.red,
+          content: Text('Attach failed: $e'),
+          // Failure = solid orange (red is for destructive actions only).
+          backgroundColor: AppColors.orangeAction,
         ),
       );
     }
@@ -172,24 +177,22 @@ class _MessageInputState extends State<MessageInput> {
     });
   }
 
+
   @override
   Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
     final bool isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
-    
+
     return Container(
-      padding: EdgeInsets.symmetric(
-        horizontal: context.spacingSm, 
-        vertical: context.isMobile ? 8.0 : 12.0
+      padding: EdgeInsets.fromLTRB(
+        context.isMobile ? 10 : 16,
+        8,
+        context.isMobile ? 10 : 16,
+        context.isMobile ? 8 : 12,
       ),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        boxShadow: [
-          BoxShadow(
-            offset: const Offset(0, -1),
-            blurRadius: 8,
-            color: Colors.black.withOpacity(0.1),
-          ),
-        ],
+        color: Theme.of(context).scaffoldBackgroundColor,
+        border: Border(top: BorderSide(color: s.outlineVariant)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -199,12 +202,13 @@ class _MessageInputState extends State<MessageInput> {
             Stack(
               children: [
                 Container(
-                  height: context.isMobile ? 80 : 100,
+                  height: context.isMobile ? 84 : 104,
                   width: double.infinity,
-                  margin: EdgeInsets.only(bottom: context.spacingSm),
+                  margin: const EdgeInsets.only(bottom: 10),
                   decoration: BoxDecoration(
-                    color: Colors.grey.shade300,
-                    borderRadius: BorderRadius.circular(8),
+                    color: s.surfaceContainer,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: s.outlineVariant),
                     image: _attachmentBytes != null
                         ? DecorationImage(
                             image: MemoryImage(_attachmentBytes!),
@@ -215,9 +219,9 @@ class _MessageInputState extends State<MessageInput> {
                   child: _attachmentBytes == null
                       ? Center(
                           child: Icon(
-                            Icons.image,
-                            size: context.isMobile ? 32 : 40,
-                            color: Colors.grey,
+                            Icons.image_outlined,
+                            size: context.isMobile ? 30 : 36,
+                            color: s.onSurfaceVariant,
                           ),
                         )
                       : null,
@@ -225,38 +229,39 @@ class _MessageInputState extends State<MessageInput> {
                 if (_isUploadingAttachment)
                   Positioned.fill(
                     child: Container(
-                      margin: EdgeInsets.only(bottom: context.spacingSm),
+                      margin: const EdgeInsets.only(bottom: 10),
                       decoration: BoxDecoration(
-                        color: Colors.black38,
-                        borderRadius: BorderRadius.circular(8),
+                        color: s.secondary.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(16),
                       ),
-                      child: const Center(
+                      child: Center(
                         child: SizedBox(
                           width: 24,
                           height: 24,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                            valueColor: AlwaysStoppedAnimation<Color>(s.onSecondary),
                           ),
                         ),
                       ),
                     ),
                   ),
                 Positioned(
-                  top: 4,
-                  right: 4,
-                  child: GestureDetector(
-                    onTap: _isUploadingAttachment ? null : _removeAttachment,
-                    child: Container(
-                      padding: EdgeInsets.all(context.isMobile ? 3 : 4),
-                      decoration: const BoxDecoration(
-                        color: Colors.black54,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.close,
-                        color: Colors.white,
-                        size: context.isMobile ? 14 : 16,
+                  top: 6,
+                  right: 6,
+                  child: Material(
+                    color: s.secondary,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: _isUploadingAttachment ? null : _removeAttachment,
+                      child: Padding(
+                        padding: const EdgeInsets.all(5),
+                        child: Icon(
+                          Icons.close_rounded,
+                          color: s.onSecondary,
+                          size: 15,
+                        ),
                       ),
                     ),
                   ),
@@ -264,95 +269,91 @@ class _MessageInputState extends State<MessageInput> {
               ],
             ),
           ],
-          
-          // Message input row with responsive layout
+
+          // Pill input bar: [attach] [ message field ] [orange send]
           LayoutBuilder(
             builder: (context, constraints) {
-              final bool isCompactWidth = constraints.maxWidth < 320;
-              
+              final pill = BorderRadius.circular(26);
+
+              final attachButton = IconButton(
+                icon: const Icon(Icons.attach_file_rounded, size: 21),
+                onPressed: _isLoading ? null : _pickImage,
+                color: s.onSurfaceVariant,
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Attach file',
+              );
+
               return Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  // Attachment button
-                  if (!isCompactWidth || isLandscape)
-                    IconButton(
-                      icon: Icon(
-                        Icons.attach_file, 
-                        size: context.isMobile ? 22 : 24
-                      ),
-                      onPressed: _isLoading ? null : _pickImage,
-                      color: Theme.of(context).colorScheme.primary,
-                      padding: EdgeInsets.all(context.isMobile ? 8 : 12),
-                      constraints: BoxConstraints(
-                        minWidth: context.isMobile ? 32 : 40, 
-                        minHeight: context.isMobile ? 32 : 40
-                      ),
-                      tooltip: 'Attach file',
-                    ),
-                  
                   // Text field
                   Expanded(
-                    child: Container(
+                    child: ConstrainedBox(
                       constraints: BoxConstraints(
-                        maxHeight: isLandscape ? 100 : 120,
+                        maxHeight: isLandscape ? 100 : 130,
                       ),
                       child: TextField(
                         controller: _controller,
                         focusNode: _focusNode,
                         decoration: InputDecoration(
-                          hintText: context.isMobile && isCompactWidth 
-                              ? 'Message...' 
-                              : 'Type a message...',
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(24),
-                            borderSide: BorderSide.none,
-                          ),
+                          hintText: 'Message…',
                           filled: true,
-                          fillColor: Theme.of(context).colorScheme.surface,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: context.isMobile ? 12 : 16,
-                            vertical: context.isMobile ? 8 : 10,
+                          fillColor: s.surface,
+                          border: OutlineInputBorder(
+                            borderRadius: pill,
+                            borderSide: BorderSide(color: s.outlineVariant),
                           ),
-                          // Show attachment button inside input for small screens
-                          prefixIcon: isCompactWidth && !isLandscape
-                              ? IconButton(
-                                  icon: const Icon(Icons.attach_file, size: 20),
-                                  onPressed: _isLoading ? null : _pickImage,
-                                  color: Theme.of(context).colorScheme.primary,
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 32, 
-                                    minHeight: 32
-                                  ),
-                                )
-                              : null,
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: pill,
+                            borderSide: BorderSide(color: s.outlineVariant),
+                          ),
+                          disabledBorder: OutlineInputBorder(
+                            borderRadius: pill,
+                            borderSide: BorderSide(color: s.outlineVariant),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: pill,
+                            borderSide: BorderSide(color: s.onSurface, width: 1.4),
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 11,
+                          ),
+                          prefixIcon: Padding(
+                            padding: const EdgeInsets.only(left: 4),
+                            child: attachButton,
+                          ),
                         ),
                         textCapitalization: TextCapitalization.sentences,
                         minLines: 1,
                         maxLines: isLandscape ? 3 : 5,
                         enabled: !_isLoading,
-                        style: TextStyle(fontSize: context.isMobile ? 14 : 16),
+                        style: TextStyle(fontSize: context.isMobile ? 14.5 : 15.5),
                       ),
                     ),
                   ),
-                  
-                  // Send button
-                  IconButton(
+                  const SizedBox(width: 8),
+
+                  // Send button (the one orange action)
+                  IconButton.filled(
                     icon: _isLoading
                         ? SizedBox(
-                            width: context.isMobile ? 20 : 24,
-                            height: context.isMobile ? 20 : 24,
-                            child: const CircularProgressIndicator(strokeWidth: 2),
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              valueColor: AlwaysStoppedAnimation<Color>(s.onPrimary),
+                            ),
                           )
-                        : Icon(
-                            Icons.send, 
-                            size: context.isMobile ? 22 : 24
-                          ),
+                        : const Icon(Icons.arrow_upward_rounded, size: 22),
                     onPressed: _isLoading ? null : _sendMessage,
-                    color: Theme.of(context).colorScheme.primary,
-                    padding: EdgeInsets.all(context.isMobile ? 8 : 12),
-                    constraints: BoxConstraints(
-                      minWidth: context.isMobile ? 32 : 40, 
-                      minHeight: context.isMobile ? 32 : 40
+                    style: IconButton.styleFrom(
+                      backgroundColor: s.primary,
+                      foregroundColor: s.onPrimary,
+                      disabledBackgroundColor: s.primary.withValues(alpha: 0.55),
+                      disabledForegroundColor: s.onPrimary,
+                      fixedSize: const Size(44, 44),
+                      minimumSize: const Size(44, 44),
                     ),
                     tooltip: 'Send message',
                   ),
@@ -364,4 +365,4 @@ class _MessageInputState extends State<MessageInput> {
       ),
     );
   }
-} 
+}

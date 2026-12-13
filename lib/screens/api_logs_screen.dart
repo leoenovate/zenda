@@ -1,7 +1,10 @@
 ﻿import 'package:flutter/material.dart';
+import '../widgets/z_loading.dart';
 import 'package:intl/intl.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import '../utils/responsive_builder.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import '../widgets/theme/theme_switcher.dart';
 
 class ApiLog {
@@ -13,6 +16,8 @@ class ApiLog {
   final String? deviceId;
   final String? errorMessage;
   final String type; // 'fingerprint', 'authentication', etc.
+  /// Optional HTTP status code, when the writer recorded one.
+  final int? statusCode;
 
   ApiLog({
     required this.id,
@@ -23,6 +28,7 @@ class ApiLog {
     this.deviceId,
     this.errorMessage,
     this.type = 'authentication',
+    this.statusCode,
   });
 
   factory ApiLog.fromFirestore(DocumentSnapshot doc) {
@@ -36,6 +42,7 @@ class ApiLog {
       deviceId: data['deviceId'],
       errorMessage: data['errorMessage'],
       type: data['type'] ?? 'authentication',
+      statusCode: int.tryParse('${data['statusCode'] ?? ''}'),
     );
   }
 }
@@ -52,6 +59,11 @@ class _ApiLogsScreenState extends State<ApiLogsScreen> {
   String _selectedFilter = 'all'; // 'all', 'success', 'failed'
   String _selectedType = 'all'; // 'all', 'fingerprint', 'authentication'
 
+  static const _statusValues = ['all', 'success', 'failed'];
+  static const _statusLabels = ['All', 'Success', 'Failed'];
+  static const _typeValues = ['all', 'fingerprint', 'authentication'];
+  static const _typeLabels = ['All', 'Fingerprint', 'Authentication'];
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -59,137 +71,170 @@ class _ApiLogsScreenState extends State<ApiLogsScreen> {
         title: const Text('API Logs'),
         actions: const [ThemeSwitcher()],
       ),
-      body: Column(
-        children: [
-          // Filters
-          Container(
-            padding: EdgeInsets.all(context.spacingMd),
-            color: Theme.of(context).colorScheme.surfaceContainer,
-            child: Row(
+      body: StreamBuilder<QuerySnapshot>(
+        stream: _getLogsStream(),
+        builder: (context, snapshot) {
+          final waiting = snapshot.connectionState == ConnectionState.waiting;
+          final logs = waiting || snapshot.hasError
+              ? <ApiLog>[]
+              : snapshot.data?.docs
+                      .map((doc) => ApiLog.fromFirestore(doc))
+                      .toList() ??
+                  <ApiLog>[];
+
+          final leading = <Widget>[
+            _buildHeader(context),
+            const SizedBox(height: 14),
+            _buildFilters(context),
+            const SizedBox(height: 12),
+            if (!waiting && !snapshot.hasError && logs.isNotEmpty) ...[
+              ZSectionTitle('Latest calls', count: logs.length),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _buildStats(logs),
+              ),
+            ],
+          ];
+
+          Widget? state;
+          if (waiting) {
+            state = const Padding(
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: ZLoading(),
+            );
+          } else if (snapshot.hasError) {
+            state = Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    value: _selectedFilter,
-                    decoration: InputDecoration(
-                      labelText: 'Status',
-                      labelStyle: const TextStyle(color: Colors.white),
-                      filled: true,
-                      fillColor: Theme.of(context).colorScheme.surfaceContainerLowest,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    dropdownColor: Theme.of(context).colorScheme.surfaceContainer,
-                    style: const TextStyle(color: Colors.white),
-                    items: const [
-                      DropdownMenuItem(value: 'all', child: Text('All')),
-                      DropdownMenuItem(value: 'success', child: Text('Success')),
-                      DropdownMenuItem(value: 'failed', child: Text('Failed')),
-                    ],
-                    onChanged: (value) {
-                      setState(() {
-                        _selectedFilter = value ?? 'all';
-                      });
-                    },
-                  ),
+                const ZEmpty(
+                  icon: Icons.error_outline_rounded,
+                  title: 'Error loading logs',
                 ),
-                SizedBox(width: context.spacingMd),
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    value: _selectedType,
-                    decoration: InputDecoration(
-                      labelText: 'Type',
-                      labelStyle: const TextStyle(color: Colors.white),
-                      filled: true,
-                      fillColor: Theme.of(context).colorScheme.surfaceContainerLowest,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    dropdownColor: Theme.of(context).colorScheme.surfaceContainer,
-                    style: const TextStyle(color: Colors.white),
-                    items: const [
-                      DropdownMenuItem(value: 'all', child: Text('All')),
-                      DropdownMenuItem(
-                          value: 'fingerprint', child: Text('Fingerprint')),
-                      DropdownMenuItem(
-                          value: 'authentication', child: Text('Authentication')),
-                    ],
-                    onChanged: (value) {
-                      setState(() {
-                        _selectedType = value ?? 'all';
-                      });
-                    },
+                const SizedBox(height: 10),
+                Text(
+                  '${snapshot.error}',
+                  textAlign: TextAlign.center,
+                  style: AppTheme.mono(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                 ),
               ],
-            ),
-          ),
+            );
+          } else if (logs.isEmpty) {
+            final filtered = _selectedFilter != 'all' || _selectedType != 'all';
+            state = ZEmpty(
+              icon: Icons.article_outlined,
+              title: 'No logs',
+              action: filtered
+                  ? OutlinedButton(
+                      onPressed: () => setState(() {
+                        _selectedFilter = 'all';
+                        _selectedType = 'all';
+                      }),
+                      child: const Text('Show all'),
+                    )
+                  : null,
+            );
+          }
 
-          // Logs list
-          Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: _getLogsStream(),
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-
-                if (snapshot.hasError) {
-                  return Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Icon(Icons.error_outline,
-                            size: 64, color: Colors.red),
-                        SizedBox(height: context.spacingMd),
-                        Text(
-                          'Error loading logs: ${snapshot.error}',
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                      ],
-                    ),
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxWidth < 640;
+              final side = constraints.maxWidth > 1128
+                  ? (constraints.maxWidth - 1080) / 2
+                  : (compact ? 16.0 : 24.0);
+              final count = leading.length + (state != null ? 1 : logs.length);
+              return ListView.builder(
+                padding: EdgeInsets.fromLTRB(side, compact ? 14 : 20, side, 20),
+                itemCount: count,
+                itemBuilder: (context, index) {
+                  if (index < leading.length) return leading[index];
+                  if (state != null) return state;
+                  final log = logs[index - leading.length];
+                  return Padding(
+                    key: ValueKey(log.id),
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _buildLogItem(log, context),
                   );
-                }
+                },
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
 
-                final logs = snapshot.data?.docs
-                        .map((doc) => ApiLog.fromFirestore(doc))
-                        .toList() ??
-                    [];
+  Widget _buildHeader(BuildContext context) {
+    return const ZPageHeader(title: 'API logs');
+  }
 
-                if (logs.isEmpty) {
-                  return Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.article_outlined,
-                            size: 64, color: Colors.grey.shade600),
-                        SizedBox(height: context.spacingMd),
-                        Text(
-                          'No API logs found',
-                          style: TextStyle(
-                            color: Colors.grey.shade400,
-                            fontSize: 18,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }
+  Widget _buildFilters(BuildContext context) {
+    final status = ZFilterChips(
+      labels: _statusLabels,
+      selected: _statusValues.indexOf(_selectedFilter).clamp(0, 2),
+      onSelected: (i) => setState(() => _selectedFilter = _statusValues[i]),
+    );
+    final type = ZFilterChips(
+      labels: _typeLabels,
+      selected: _typeValues.indexOf(_selectedType).clamp(0, 2),
+      onSelected: (i) => setState(() => _selectedType = _typeValues[i]),
+    );
 
-                return ListView.builder(
-                  padding: EdgeInsets.all(context.spacingMd),
-                  itemCount: logs.length,
-                  itemBuilder: (context, index) {
-                    final log = logs[index];
-                    return _buildLogItem(log, context);
-                  },
-                );
-              },
+    Widget group(String label, Widget chips) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: zMeta(context),
+              ),
             ),
-          ),
+            const SizedBox(height: 6),
+            chips,
+          ],
+        );
+
+    return ZCard(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Wrap(
+        spacing: 24,
+        runSpacing: 12,
+        children: [
+          group('Status', status),
+          group('Type', type),
         ],
       ),
+    );
+  }
+
+  /// "92 ok · 8 failed · 92%" — one line, numbers in mono.
+  Widget _buildStats(List<ApiLog> logs) {
+    final ok = logs.where((l) => l.success).length;
+    final failed = logs.length - ok;
+    final rate = logs.isEmpty ? 0 : (ok / logs.length * 100).round();
+    final meta = zMeta(context);
+    final numStyle = AppTheme.mono(
+      fontSize: 12.5,
+      color: Theme.of(context).colorScheme.onSurface,
+    ).copyWith(fontWeight: FontWeight.w600);
+    return Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(text: '$ok', style: numStyle),
+          const TextSpan(text: ' ok · '),
+          TextSpan(text: '$failed', style: numStyle),
+          const TextSpan(text: ' failed · '),
+          TextSpan(text: '$rate%', style: numStyle),
+        ],
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(fontSize: 12.5, color: meta),
     );
   }
 
@@ -211,136 +256,105 @@ class _ApiLogsScreenState extends State<ApiLogsScreen> {
     return query.snapshots();
   }
 
+  /// Status tag, single hue: success = good (basalt on grey), failure = bad
+  /// (white on solid orange). Shows the HTTP code when one was recorded.
+  Widget _statusBadge(ApiLog log) {
+    final tone = log.success ? ZTone.good : ZTone.bad;
+    final code = log.statusCode;
+    return ZTag(
+      code != null ? '$code' : (log.success ? 'OK' : 'Failed'),
+      tone: tone,
+    );
+  }
+
+  /// Row: name · one meta line (type · device · id in mono) · time + status.
   Widget _buildLogItem(ApiLog log, BuildContext context) {
-    return Card(
-      color: Theme.of(context).colorScheme.surfaceContainer,
-      margin: EdgeInsets.only(bottom: context.spacingSm),
-      child: Padding(
-        padding: EdgeInsets.all(context.spacingMd),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: log.success
-                        ? Colors.green.withOpacity(0.2)
-                        : Colors.red.withOpacity(0.2),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    log.success ? Icons.check_circle : Icons.error,
-                    color: log.success ? Colors.green : Colors.red,
-                    size: 20,
-                  ),
-                ),
-                SizedBox(width: context.spacingMd),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        log.studentName ?? 'Unknown Student',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 16,
-                        ),
+    final s = Theme.of(context).colorScheme;
+    final meta = zMeta(context);
+    final bad = ZToneColors.of(context, ZTone.bad);
+    final type = log.type.isEmpty
+        ? ''
+        : '${log.type[0].toUpperCase()}${log.type.substring(1).toLowerCase()}';
+    final ids = [
+      if ((log.deviceId ?? '').isNotEmpty) log.deviceId!,
+      if (log.studentId.isNotEmpty) log.studentId,
+    ];
+
+    return ZCard(
+      radius: 12,
+      padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      log.studentName ?? 'Unknown ${T.v.l(T.v.member)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: s.onSurface,
+                        fontWeight: FontWeight.w500,
+                        fontSize: 14.5,
                       ),
-                      SizedBox(height: context.spacingXs),
-                      Row(
+                    ),
+                    const SizedBox(height: 2),
+                    Text.rich(
+                      TextSpan(
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: _getTypeColor(log.type).withOpacity(0.2),
-                              borderRadius: BorderRadius.circular(4),
+                          TextSpan(text: type),
+                          for (final id in ids) ...[
+                            const TextSpan(text: ' · '),
+                            TextSpan(
+                              text: id,
+                              style: AppTheme.mono(fontSize: 12, color: meta),
                             ),
-                            child: Text(
-                              log.type.toUpperCase(),
-                              style: TextStyle(
-                                color: _getTypeColor(log.type),
-                                fontSize: 10,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                          SizedBox(width: context.spacingSm),
-                          Text(
-                            DateFormat('MMM d, yyyy HH:mm:ss')
-                                .format(log.timestamp),
-                            style: TextStyle(
-                              color: Colors.grey.shade400,
-                              fontSize: 12,
-                            ),
-                          ),
+                          ],
                         ],
                       ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            if (log.errorMessage != null) ...[
-              SizedBox(height: context.spacingSm),
-              Container(
-                padding: EdgeInsets.all(context.spacingSm),
-                decoration: BoxDecoration(
-                  color: Colors.red.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.error_outline,
-                        color: Colors.red, size: 16),
-                    SizedBox(width: context.spacingSm),
-                    Expanded(
-                      child: Text(
-                        log.errorMessage!,
-                        style: const TextStyle(
-                          color: Colors.red,
-                          fontSize: 12,
-                        ),
-                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: meta),
                     ),
                   ],
                 ),
               ),
-            ],
-            if (log.deviceId != null) ...[
-              SizedBox(height: context.spacingXs),
-              Text(
-                'Device: ${log.deviceId}',
-                style: TextStyle(
-                  color: Colors.grey.shade500,
-                  fontSize: 11,
-                ),
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    DateFormat('d MMM HH:mm:ss').format(log.timestamp),
+                    style: AppTheme.mono(fontSize: 12, color: s.onSurface),
+                  ),
+                  const SizedBox(height: 3),
+                  _statusBadge(log),
+                ],
               ),
             ],
+          ),
+          if (log.errorMessage != null) ...[
+            const SizedBox(height: 9),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: bad.bg,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                log.errorMessage!,
+                style: AppTheme.mono(fontSize: 12, color: bad.fg),
+              ),
+            ),
           ],
-        ),
+        ],
       ),
     );
   }
-
-  Color _getTypeColor(String type) {
-    switch (type.toLowerCase()) {
-      case 'fingerprint':
-        return Colors.blue;
-      case 'authentication':
-        return Colors.purple;
-      default:
-        return Colors.grey;
-    }
-  }
 }
-
-
-
-
-
-
-

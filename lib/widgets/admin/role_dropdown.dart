@@ -57,13 +57,17 @@ class RoleDropdown extends StatelessWidget {
     return DropdownButtonFormField<String?>(
       key: ValueKey('role-dropdown-$kind-$schoolId-$value'),
       initialValue: value,
-      decoration: adminInputDecoration(label),
+      decoration: adminInputDecoration(label).copyWith(
+        prefixIcon: const Icon(Icons.badge_outlined, size: 20),
+      ),
+      icon: const Icon(Icons.expand_more_rounded),
+      borderRadius: BorderRadius.circular(16),
       dropdownColor: Theme.of(context).colorScheme.surface,
       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
       items: [
         const DropdownMenuItem<String?>(
           value: null,
-          child: Text('No role selected'),
+          child: Text('No role'),
         ),
         for (final r in eligible)
           DropdownMenuItem<String?>(value: r.id, child: Text(r.name)),

@@ -1,18 +1,31 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:fl_chart/fl_chart.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:provider/provider.dart';
 import '../models/school.dart';
 import '../models/device.dart';
 import '../models/user.dart' as app_user;
-import '../models/student.dart';
 import '../models/session.dart';
+import '../services/app_update/update_service.dart';
+import '../services/fast_read.dart';
+import '../widgets/z_loading.dart';
+import '../widgets/app_update/update_overlay.dart';
 import '../services/firebase_service.dart';
 import '../services/auth_service.dart';
+import '../services/app_ready.dart';
 import '../services/auth_storage_service.dart';
+import '../services/device_heartbeat_service.dart';
+import '../services/live_location_service.dart';
 import '../services/role_constants.dart';
+import '../services/shift_board_service.dart';
+import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_controller.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import '../utils/responsive_builder.dart';
+import '../widgets/map/location_picker.dart';
 import '../widgets/navigation/mobile_bottom_nav_shell.dart';
 import '../widgets/navigation/mobile_nav_sheet.dart';
 import '../widgets/theme/theme_switcher.dart';
@@ -25,6 +38,7 @@ import 'admin/sessions_screen.dart';
 import 'admin/workers_screen.dart';
 import 'admin/staff_time_off_screen.dart';
 import 'admin/system_config_screen.dart';
+import 'admin/device_enrollments_screen.dart';
 
 class SystemOwnerDashboard extends StatefulWidget {
   const SystemOwnerDashboard({super.key});
@@ -41,39 +55,83 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
   List<School> schools = [];
   List<Device> devices = [];
   List<app_user.AppUser> users = [];
-  List<Student> students = [];
-  List<Map<String, dynamic>> recentActivity = [];
+
+  /// All shifts (sessions); today's are picked with [ShiftBoardService].
+  List<Session> sessions = [];
+
+  // Scanner heartbeats (the one status rule), refreshed every 30 s.
+  Map<String, DeviceHeartbeat> _heartbeats = const {};
+  DateTime? _heartbeatsAt;
+  bool _heartbeatBusy = false;
+  Timer? _tick;
+
+  // Today's shift boards, keyed by "sessionId@yyyy-mm-dd".
+  final Map<String, ShiftBoard> _boards = {};
+  final Map<String, DateTime> _boardsAt = {};
+  final Set<String> _boardsLoading = {};
+  final Set<String> _boardsFailed = {};
+  bool _boardsScheduled = false;
+
+  // "On my way" positions per organisation (first Now rows only).
+  final Map<String, StreamSubscription<List<LiveLocation>>> _liveSubs = {};
+  final Map<String, List<LiveLocation>> _onTheWay = {};
 
   // Schools view state
   String _searchQuery = '';
+  final _schoolSearch = TextEditingController();
   _MobileSchoolDetail? _mobileSchoolDetail;
 
   @override
   void initState() {
     super.initState();
+    // Reopen the section the user was going to when an update reloaded.
+    final resume = UpdateService.instance.takeResumeSection('owner');
+    _selectedIndex = int.tryParse(resume ?? '') ?? _selectedIndex;
     _loadData();
+    // Background refresh found newer server data: re-read (from cache).
+    FastRead.changes.addListener(_loadData);
+    _tick = Timer.periodic(const Duration(seconds: 30), (_) => _onTick());
+  }
+
+  @override
+  void dispose() {
+    FastRead.changes.removeListener(_loadData);
+    _tick?.cancel();
+    for (final sub in _liveSubs.values) {
+      sub.cancel();
+    }
+    _liveSubs.clear();
+    _schoolSearch.dispose();
+    _deviceSearch.dispose();
+    super.dispose();
   }
 
   Future<void> _loadData() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getSchools(),
         FirebaseService.getDevices(),
         FirebaseService.getUsers(),
-        FirebaseService.getStudents(),
-        FirebaseService.getRecentActivity(limit: 4),
+        // Optional: without shifts the Now list just says "No shift today".
+        FirebaseService.getSessions().catchError((_) => <Session>[]),
       ]);
+      if (!mounted) {
+        AppReady.release();
+        return;
+      }
 
       setState(() {
         schools = results[0] as List<School>;
         devices = results[1] as List<Device>;
         users = results[2] as List<app_user.AppUser>;
-        students = results[3] as List<Student>;
-        recentActivity = results[4] as List<Map<String, dynamic>>;
+        sessions = results[3] as List<Session>;
         _isLoading = false;
+        AppReady.release();
       });
+      _refreshHeartbeats();
     } catch (e) {
+      AppReady.release();
+      if (!mounted) return;
       setState(() => _isLoading = false);
       if (mounted) {
         ScaffoldMessenger.of(
@@ -113,28 +171,31 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     );
   }
 
-  static const _mobileDestinations = [
-    MobileNavDestination(
-      icon: Icons.dashboard_outlined,
-      selectedIcon: Icons.dashboard,
-      label: 'Dashboard',
+  // Phone bottom bar (Shift board order): Now · organisations · shifts ·
+  // scanners are one tap each; everything else sits one level down in the
+  // "More" sheet (2 taps).
+  List<MobileNavDestination> get _mobileDestinations => [
+    const MobileNavDestination(
+      icon: Icons.schedule_outlined,
+      selectedIcon: Icons.schedule_rounded,
+      label: 'Now',
     ),
     MobileNavDestination(
-      icon: Icons.school_outlined,
-      selectedIcon: Icons.school,
-      label: 'Schools',
+      icon: Icons.apartment_outlined,
+      selectedIcon: Icons.apartment_rounded,
+      label: T.v.orgs,
     ),
     MobileNavDestination(
+      icon: Icons.calendar_today_outlined,
+      selectedIcon: Icons.calendar_today_rounded,
+      label: T.v.shifts,
+    ),
+    const MobileNavDestination(
       icon: Icons.fingerprint_outlined,
       selectedIcon: Icons.fingerprint,
-      label: 'Devices',
+      label: 'Scanners',
     ),
-    MobileNavDestination(
-      icon: Icons.insights_outlined,
-      selectedIcon: Icons.insights_rounded,
-      label: 'Reports',
-    ),
-    MobileNavDestination(
+    const MobileNavDestination(
       icon: Icons.more_horiz,
       selectedIcon: Icons.more_horiz,
       label: 'More',
@@ -147,9 +208,9 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
         return 0;
       case 1:
         return 1;
-      case 2:
+      case 6:
         return 2;
-      case 9:
+      case 2:
         return 3;
       default:
         return 4;
@@ -162,29 +223,29 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     }
     switch (_selectedIndex) {
       case 0:
-        return 'Dashboard';
+        return 'Now';
       case 1:
-        return 'Schools';
+        return T.v.orgs;
       case 2:
-        return 'Devices';
+        return 'Scanners';
       case 3:
-        return 'Teachers';
+        return T.v.leads;
       case 4:
-        return 'Classes';
+        return T.v.groups;
       case 5:
-        return 'Parents';
+        return T.v.contacts;
       case 6:
-        return 'Sessions';
+        return T.v.shifts;
       case 7:
-        return 'Workers';
+        return T.v.workers;
       case 8:
-        return 'Time off';
+        return T.v.leave;
       case 9:
         return 'Reports';
       case 10:
         return 'System';
       default:
-        return 'Zenda Admin';
+        return 'Zenda';
     }
   }
 
@@ -196,116 +257,89 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     final sectionIndex = switch (index) {
       0 => 0,
       1 => 1,
-      2 => 2,
-      3 => 9,
+      2 => 6,
+      3 => 2,
       _ => _selectedIndex,
     };
-    if (sectionIndex == _selectedIndex) return;
+    if (sectionIndex == _selectedIndex && _mobileSchoolDetail == null) return;
+    _goTo(sectionIndex);
+  }
+
+  /// Opens a shell section (sidebar, bottom bar, More sheet, dashboard links).
+  void _goTo(int index) {
+    // A waiting update switches here and reopens [index] on the new build.
+    UpdateService.instance.navigated('owner', '$index');
     setState(() {
-      _selectedIndex = sectionIndex;
+      _selectedIndex = index;
       _mobileSchoolDetail = null;
     });
+    // "On my way" watches run only while Now is open.
+    if (index != 0) _syncLiveWatch(on: false);
+    // Scanner status shown on arrival is at most ~25 s old.
+    final at = _heartbeatsAt;
+    if (_statusSections.contains(index) &&
+        (at == null ||
+            DateTime.now().difference(at) > const Duration(seconds: 25))) {
+      _refreshHeartbeats();
+    }
   }
 
   void _showMobileMoreSheet() {
     showMobileNavSheet(
       context,
       title: 'More',
+      // People first: they are the most-used sections after the bottom bar.
+      // No group headers: seven rows read fine without them.
       items: [
-        MobileNavSheetItem(
-          icon: Icons.person_outline,
-          label: 'Teachers',
-          selected: _selectedIndex == 3,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 3;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.class_outlined,
-          label: 'Classes',
-          selected: _selectedIndex == 4,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 4;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.family_restroom,
-          label: 'Parents',
-          selected: _selectedIndex == 5,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 5;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.event_note_outlined,
-          label: 'Sessions',
-          selected: _selectedIndex == 6,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 6;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.engineering_outlined,
-          label: 'Workers',
-          selected: _selectedIndex == 7,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 7;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.event_busy_outlined,
-          label: 'Time off',
-          selected: _selectedIndex == 8,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 8;
-                _mobileSchoolDetail = null;
-              }),
-        ),
-        MobileNavSheetItem(
-          icon: Icons.settings_outlined,
-          label: 'System',
-          selected: _selectedIndex == 10,
-          onTap:
-              () => setState(() {
-                _selectedIndex = 10;
-                _mobileSchoolDetail = null;
-              }),
-        ),
+        _moreItem(Icons.supervisor_account_outlined, T.v.leads, 3),
+        _moreItem(Icons.engineering_outlined, T.v.workers, 7),
+        _moreItem(Icons.contact_phone_outlined, T.v.contacts, 5),
+        _moreItem(Icons.event_busy_outlined, T.v.leave, 8),
+        _moreItem(Icons.groups_outlined, T.v.groups, 4),
+        _moreItem(Icons.insights_rounded, 'Reports', 9),
+        _moreItem(Icons.settings_outlined, 'System', 10),
       ],
       footerWidgets: [
-        const Divider(),
+        const Divider(height: 12),
         const ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
           title: Text('Theme'),
           leading: Icon(Icons.palette_outlined),
           trailing: ThemeSwitcher(onAppBar: false),
         ),
         ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
           leading: const Icon(Icons.logout),
-          title: const Text('Logout'),
+          title: const Text('Log out'),
           onTap: _logout,
         ),
       ],
     );
   }
 
+  MobileNavSheetItem _moreItem(IconData icon, String label, int index) {
+    return MobileNavSheetItem(
+      icon: icon,
+      label: label,
+      selected: _selectedIndex == index,
+      onTap: () => _goTo(index),
+    );
+  }
+
   Widget _buildMobileLayout() {
-    final colorScheme = Theme.of(context).colorScheme;
     final showingSchoolDetail = _mobileSchoolDetail != null;
-    return MobileBottomNavShell(
+    // Basalt app bar (from the theme) with the brand tile and the section
+    // title, like the Shift board top bar. System Back closes an open
+    // organisation first.
+    return PopScope(
+      canPop: !showingSchoolDetail,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _mobileSchoolDetail = null);
+      },
+      child: MobileBottomNavShell(
       appBar: AppBar(
-        backgroundColor: colorScheme.surface,
-        elevation: 0,
         leading:
             showingSchoolDetail
                 ? IconButton(
@@ -313,9 +347,21 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   onPressed: () => setState(() => _mobileSchoolDetail = null),
                 )
                 : null,
-        title: Text(
-          _mobileSectionTitle,
-          style: TextStyle(color: colorScheme.onSurface),
+        titleSpacing: showingSchoolDetail ? 0 : 16,
+        title: Row(
+          children: [
+            if (!showingSchoolDetail) ...[
+              _buildBrandMark(size: 28),
+              const SizedBox(width: 10),
+            ],
+            Flexible(
+              child: Text(
+                _mobileSectionTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
         ),
         automaticallyImplyLeading: showingSchoolDetail,
       ),
@@ -323,146 +369,178 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       destinations: _mobileDestinations,
       selectedIndex: _mobileNavIndex,
       onDestinationSelected: _onMobileNavTap,
+      ),
     );
   }
 
   Widget _buildSidebar({bool isTablet = false}) {
     // Auto-collapse sidebar on tablet, allow manual toggle on desktop
+    final collapsed = _sidebarCollapsed;
     final sidebarWidth =
-        isTablet
-            ? (_sidebarCollapsed ? 70.0 : 200.0)
-            : (_sidebarCollapsed ? 70.0 : 240.0);
+        isTablet ? (collapsed ? 76.0 : 220.0) : (collapsed ? 76.0 : 260.0);
+    const faint = AppColors.onShellMuted;
+    final hairline = AppColors.cream.withValues(alpha: 0.1);
 
     return Container(
       width: sidebarWidth,
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primary,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.1),
-            blurRadius: 10,
-            offset: const Offset(2, 0),
-          ),
-        ],
-      ),
+      color: AppColors.ink,
+      padding: const EdgeInsets.fromLTRB(12, 16, 12, 12),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Logo and collapse button
-          Container(
-            padding: const EdgeInsets.all(12),
+          // Brand + collapse toggle
+          Padding(
+            padding: EdgeInsets.fromLTRB(collapsed ? 0 : 6, 0, 0, 10),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              mainAxisAlignment:
+                  collapsed ? MainAxisAlignment.center : MainAxisAlignment.start,
               children: [
-                if (!_sidebarCollapsed)
-                  Row(
-                    children: [
-                      const ZendaLogo(
-                        size: 32,
-                        tone: ZendaLogoTone.onBrand,
+                if (!collapsed) ...[
+                  _buildBrandMark(),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          const TextSpan(
+                            text: 'Zenda ',
+                            style: TextStyle(
+                              color: AppColors.cream,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const TextSpan(
+                            text: 'admin',
+                            style: TextStyle(
+                              color: AppColors.onShellMuted,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 10),
-                      const Text(
-                        'Zenda Admin',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                    ],
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
+                ],
                 IconButton(
                   icon: Icon(
-                    _sidebarCollapsed
-                        ? Icons.chevron_right
-                        : Icons.chevron_left,
-                    color: Colors.white70,
+                    collapsed ? Icons.chevron_right : Icons.chevron_left,
+                    color: faint,
                     size: 20,
                   ),
                   onPressed: () {
                     setState(() => _sidebarCollapsed = !_sidebarCollapsed);
                   },
-                  tooltip: _sidebarCollapsed ? 'Expand' : 'Collapse',
+                  tooltip: collapsed ? 'Expand' : 'Collapse',
+                  visualDensity: VisualDensity.compact,
                 ),
               ],
             ),
           ),
-          const Divider(color: Colors.white30, height: 1),
-          // Navigation items
+          // Navigation items, grouped like the prototype shell
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              padding: EdgeInsets.zero,
               children: [
-                _buildNavItem(Icons.dashboard, 'Dashboard', 0),
-                _buildNavItem(Icons.school, 'Schools', 1),
-                _buildNavItem(Icons.fingerprint, 'Devices', 2),
-                _buildNavItem(Icons.person, 'Teachers', 3),
-                _buildNavItem(Icons.class_, 'Classes', 4),
-                _buildNavItem(Icons.family_restroom, 'Parents', 5),
-                _buildNavItem(Icons.event_note, 'Sessions', 6),
-                _buildNavItem(Icons.engineering, 'Workers', 7),
-                _buildNavItem(Icons.event_busy, 'Time off', 8),
+                _buildNavLabel('Overview'),
+                _buildNavItem(Icons.schedule_outlined, 'Now', 0),
                 _buildNavItem(Icons.insights_rounded, 'Reports', 9),
-                _buildNavItem(Icons.settings, 'System', 10),
+                _buildNavLabel(T.v.org),
+                _buildNavItem(Icons.apartment_outlined, T.v.orgs, 1),
+                _buildNavItem(Icons.fingerprint, 'Scanners', 2),
+                _buildNavItem(Icons.calendar_today_outlined, T.v.shifts, 6),
+                _buildNavItem(Icons.groups_outlined, T.v.groups, 4),
+                _buildNavLabel(T.v.people),
+                _buildNavItem(
+                  Icons.supervisor_account_outlined,
+                  T.v.leads,
+                  3,
+                ),
+                _buildNavItem(Icons.contact_phone_outlined, T.v.contacts, 5),
+                _buildNavItem(Icons.engineering_outlined, T.v.workers, 7),
+                _buildNavItem(Icons.event_busy_outlined, T.v.leave, 8),
+                _buildNavLabel('Platform'),
+                _buildNavItem(Icons.settings_outlined, 'System', 10),
               ],
             ),
           ),
           // User profile section
           Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.only(top: 8),
             decoration: BoxDecoration(
-              border: Border(
-                top: BorderSide(color: Colors.white.withOpacity(0.3), width: 1),
-              ),
+              border: Border(top: BorderSide(color: hairline)),
             ),
-            child: Row(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                CircleAvatar(
-                  backgroundColor: Colors.white.withOpacity(0.2),
-                  radius: 16,
-                  child: const Text(
-                    'S',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                    ),
+                if (!collapsed)
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: ThemeSwitcher(compact: true),
                   ),
+                const SizedBox(height: 4),
+                Row(
+                  mainAxisAlignment:
+                      collapsed
+                          ? MainAxisAlignment.center
+                          : MainAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      alignment: Alignment.center,
+                      decoration: const BoxDecoration(
+                        color: AppColors.shell2,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Text(
+                        'SO',
+                        style: TextStyle(
+                          color: AppColors.cream,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    if (!collapsed) ...[
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'System Owner',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: AppColors.cream,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: Icon(Icons.logout, color: faint, size: 18),
+                        onPressed: _logout,
+                        tooltip: 'Log out',
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ],
                 ),
-                if (!_sidebarCollapsed) ...[
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: const [
-                        Text(
-                          'System Owner',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                          ),
-                        ),
-                        Text(
-                          'Full Access',
-                          style: TextStyle(color: Colors.white70, fontSize: 11),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const ThemeSwitcher(),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.logout,
-                      color: Colors.white70,
-                      size: 18,
-                    ),
-                    onPressed: _logout,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(),
-                  ),
-                ],
+                const SizedBox(height: 4),
+                Align(
+                  alignment:
+                      collapsed ? Alignment.center : Alignment.centerLeft,
+                  child: AppVersionTag(color: faint, compact: collapsed),
+                ),
               ],
             ),
           ),
@@ -471,42 +549,87 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     );
   }
 
+  /// Basalt tile carrying the Zenda mark in hi-vis (sidebar + app bar).
+  Widget _buildBrandMark({double size = 30}) {
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: AppColors.shell2,
+        borderRadius: BorderRadius.circular(size * 0.3),
+      ),
+      child: ZendaLogo(size: size * 0.6, color: AppColors.hivis),
+    );
+  }
+
+  Widget _buildNavLabel(String label) {
+    if (_sidebarCollapsed) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+        child: Divider(
+          height: 1,
+          color: AppColors.cream.withValues(alpha: 0.1),
+        ),
+      );
+    }
+    // Sentence-case group label (no all-caps).
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 14, 12, 4),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          color: AppColors.onShellMuted,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    );
+  }
+
+  /// Sidebar item: the selected one sits on a lighter basalt bar with a
+  /// hi-vis icon (same mark as the phone bottom bar).
   Widget _buildNavItem(IconData icon, String label, int index) {
     final isSelected = _selectedIndex == index;
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: isSelected ? Colors.white.withOpacity(0.2) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
-        border:
-            isSelected
-                ? Border.all(color: Colors.white.withOpacity(0.3), width: 1)
-                : null,
-      ),
+    final collapsed = _sidebarCollapsed;
+    final fg = isSelected ? AppColors.cream : AppColors.onShellMuted;
+    final item = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(
-        color: Colors.transparent,
+        color: isSelected ? AppColors.shell2 : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: () => setState(() => _selectedIndex = index),
+          borderRadius: BorderRadius.circular(10),
+          hoverColor: AppColors.cream.withValues(alpha: 0.06),
+          onTap: () => _goTo(index),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            padding: EdgeInsets.symmetric(
+              horizontal: collapsed ? 0 : 12,
+              vertical: 10,
+            ),
             child: Row(
+              mainAxisAlignment:
+                  collapsed ? MainAxisAlignment.center : MainAxisAlignment.start,
               children: [
                 Icon(
                   icon,
-                  color: isSelected ? Colors.white : Colors.white70,
-                  size: 18,
+                  color: isSelected ? AppColors.hivis : fg,
+                  size: 19,
                 ),
-                if (!_sidebarCollapsed) ...[
+                if (!collapsed) ...[
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
                       label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: isSelected ? Colors.white : Colors.white70,
+                        color: fg,
                         fontWeight:
-                            isSelected ? FontWeight.w600 : FontWeight.normal,
-                        fontSize: 13,
+                            isSelected ? FontWeight.w600 : FontWeight.w500,
+                        fontSize: 14,
                       ),
                     ),
                   ),
@@ -517,16 +640,33 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
         ),
       ),
     );
+    return collapsed ? Tooltip(message: label, child: item) : item;
   }
 
   Widget _buildMainContent() {
-    if (_isLoading) {
-      return Center(
-        child: CircularProgressIndicator(
-          valueColor: AlwaysStoppedAnimation<Color>(
-            Theme.of(context).colorScheme.primary,
-          ),
-        ),
+    if (_isLoading) return const ZLoading();
+
+    // Phones: an organisation opened from Now or the list shows in place
+    // (back returns to where it was opened).
+    if (_mobileSchoolDetail != null) {
+      final detail = _mobileSchoolDetail!;
+      return _SchoolDetailsPanel(
+        embedded: true,
+        onClose: () => setState(() => _mobileSchoolDetail = null),
+        onEdit: () {
+          setState(() => _mobileSchoolDetail = null);
+          _showEditSchoolDialog(detail.school);
+        },
+        school: detail.school,
+        schoolDevices: detail.schoolDevices,
+        schoolAdmins: detail.schoolAdmins,
+        schoolSessions: detail.schoolSessions,
+        heartbeats: _heartbeats,
+        statusReady: _statusReady,
+        onAddAdmin: () => _showAddAdminDialog(detail.school.id!),
+        onEditAdmin: (admin) => _showEditAdminDialog(admin),
+        onResetPassword: (admin) => _showResetPasswordDialog(admin),
+        onDeactivateAdmin: (admin) => _showDeactivateAdminDialog(admin),
       );
     }
 
@@ -534,26 +674,6 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       case 0:
         return _buildDashboard();
       case 1:
-        if (_mobileSchoolDetail != null) {
-          final detail = _mobileSchoolDetail!;
-          return _SchoolDetailsPanel(
-            embedded: true,
-            onClose: () => setState(() => _mobileSchoolDetail = null),
-            school: detail.school,
-            schoolDevices: detail.schoolDevices,
-            schoolAdmins: detail.schoolAdmins,
-            schoolSessions: detail.schoolSessions,
-            deviceCount: detail.deviceCount,
-            activeDeviceCount: detail.activeDeviceCount,
-            offlineDeviceCount: detail.offlineDeviceCount,
-            initial: detail.initial,
-            color: detail.color,
-            onAddAdmin: () => _showAddAdminDialog(detail.school.id!),
-            onEditAdmin: (admin) => _showEditAdminDialog(admin),
-            onResetPassword: (admin) => _showResetPasswordDialog(admin),
-            onDeactivateAdmin: (admin) => _showDeactivateAdminDialog(admin),
-          );
-        }
         return _buildSchoolsView();
       case 2:
         return _buildDevicesView();
@@ -578,798 +698,845 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     }
   }
 
-  Widget _buildDashboard() {
-    final activeDevices = devices.where((d) => d.status == 'active').length;
-    final offlineDevices = devices.where((d) => d.status == 'offline').length;
-    final adminUsers =
-        users.where((u) => AuthRoles.isSchoolAdmin(u.role)).length;
+  // ---------------------------------------------------------------------
+  // Scanner status: the ONE rule (heartbeat freshness), never device.status
+  // ---------------------------------------------------------------------
 
-    // Responsive padding
+  /// Sections that show scanner status (Now, organisations, scanners).
+  static const _statusSections = {0, 1, 2};
+
+  /// True once the first heartbeat read finished (before that a scanner's
+  /// status is unknown, never guessed).
+  bool get _statusReady => _heartbeatsAt != null;
+
+  /// `'active' | 'offline' | 'maintenance'` from the heartbeat.
+  String _statusOf(Device d) =>
+      DeviceHeartbeatService.effectiveStatus(d, _heartbeats);
+
+  /// Status for display: null while the first heartbeat read is running.
+  String? _shownStatus(Device d) => _statusReady ? _statusOf(d) : null;
+
+  DateTime? _seenOf(Device d) => DeviceHeartbeatService.lastSeen(d, _heartbeats);
+
+  /// Every 30 s while a status section is open: heartbeats, and on Now the
+  /// shift boards older than 2 min.
+  void _onTick() {
+    if (!mounted || !_statusSections.contains(_selectedIndex)) return;
+    _refreshHeartbeats();
+    if (_selectedIndex == 0) {
+      _ensureBoards(maxAge: const Duration(minutes: 2));
+    }
+  }
+
+  Future<void> _refreshHeartbeats() async {
+    if (_heartbeatBusy) return;
+    if (devices.isEmpty) {
+      if (mounted) setState(() => _heartbeatsAt = DateTime.now());
+      return;
+    }
+    _heartbeatBusy = true;
+    try {
+      final heartbeats = await DeviceHeartbeatService.fetchHeartbeatsSafe(
+        devices,
+      );
+      if (!mounted) return;
+      setState(() {
+        _heartbeats = heartbeats;
+        _heartbeatsAt = DateTime.now();
+      });
+    } finally {
+      _heartbeatBusy = false;
+    }
+  }
+
+  String _deviceTitle(Device d) {
+    final name = (d.deviceName ?? '').trim();
+    return name.isNotEmpty ? name : d.deviceId;
+  }
+
+  String? _schoolNameFor(String? schoolId) {
+    if (schoolId == null) return null;
+    for (final school in schools) {
+      if (school.id == schoolId) return school.name;
+    }
+    return null;
+  }
+
+  /// Offline first (most recently lost first), then maintenance, then online.
+  List<Device> _byUrgency(Iterable<Device> list) {
+    int rank(Device d) => switch (_shownStatus(d)) {
+      'offline' => 0,
+      'maintenance' => 1,
+      _ => 2,
+    };
+    final out = list.toList();
+    out.sort((a, b) {
+      final r = rank(a).compareTo(rank(b));
+      if (r != 0) return r;
+      final sa = _seenOf(a);
+      final sb = _seenOf(b);
+      if (sa != null && sb != null && sa != sb) return sb.compareTo(sa);
+      if (sa != null && sb == null) return -1;
+      if (sa == null && sb != null) return 1;
+      return _deviceTitle(a).toLowerCase().compareTo(
+        _deviceTitle(b).toLowerCase(),
+      );
+    });
+    return out;
+  }
+
+  // ---------------------------------------------------------------------
+  // Today's shift per organisation (read-only, lazy)
+  // ---------------------------------------------------------------------
+
+  /// Boards are loaded for at most this many organisations (the first rows).
+  static const _boardLimit = 6;
+
+  static DateTime? _clock(DateTime day, String? hhmm) {
+    if (hhmm == null) return null;
+    final m = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(hhmm.trim());
+    if (m == null) return null;
+    return DateTime(
+      day.year,
+      day.month,
+      day.day,
+      int.parse(m.group(1)!),
+      int.parse(m.group(2)!),
+    );
+  }
+
+  /// 0 running now · 1 later today · 2 ended · 3 no shift today.
+  static int _shiftPhase(Session? shift, DateTime now) {
+    if (shift == null) return 3;
+    final t = shift.effectiveTimesFor(now);
+    final start = _clock(now, t.startTime);
+    var end = _clock(now, t.endTime);
+    if (start != null && end != null && end.isBefore(start)) {
+      end = end.add(const Duration(days: 1)); // overnight shift
+    }
+    if (start != null && now.isBefore(start)) return 1;
+    if (end != null && now.isAfter(end)) return 2;
+    return 0;
+  }
+
+  String _boardKey(Session shift, DateTime now) =>
+      '${shift.id}@${ShiftBoardService.dateKey(now)}';
+
+  /// One row per organisation with today's best shift, running ones first.
+  List<_OrgNow> _orgRows(DateTime now) {
+    final byOrg = <String, List<Session>>{};
+    for (final s in sessions) {
+      byOrg.putIfAbsent(s.schoolId, () => []).add(s);
+    }
+    final rows = <_OrgNow>[];
+    for (final school in schools) {
+      final today = ShiftBoardService.shiftsForToday(
+        byOrg[school.id] ?? const [],
+        now: now,
+      );
+      final shift = today.isEmpty ? null : today.first;
+      rows.add(_OrgNow(school, shift, _shiftPhase(shift, now)));
+    }
+    rows.sort((a, b) {
+      final p = a.phase.compareTo(b.phase);
+      if (p != 0) return p;
+      return a.school.name.toLowerCase().compareTo(b.school.name.toLowerCase());
+    });
+    return rows;
+  }
+
+  /// Loads the boards of the first [_boardLimit] rows that have a shift.
+  /// With [maxAge], boards older than that are reloaded (kept on screen
+  /// meanwhile).
+  void _ensureBoards({Duration? maxAge}) {
+    final now = DateTime.now();
+    for (final row in _orgRows(now).take(_boardLimit)) {
+      final shift = row.shift;
+      if (shift == null || shift.id == null) continue;
+      final key = _boardKey(shift, now);
+      if (_boardsLoading.contains(key)) continue;
+      final at = _boardsAt[key];
+      final due = at == null || (maxAge != null && now.difference(at) > maxAge);
+      if (due) _loadBoard(shift, key);
+    }
+  }
+
+  Future<void> _loadBoard(Session shift, String key) async {
+    _boardsLoading.add(key);
+    try {
+      final board = await ShiftBoardService.load(shift);
+      if (!mounted) return;
+      setState(() {
+        _boards[key] = board;
+        _boardsFailed.remove(key);
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _boardsFailed.add(key));
+    } finally {
+      _boardsAt[key] = DateTime.now();
+      _boardsLoading.remove(key);
+    }
+  }
+
+  /// Watches "On my way" positions for the organisations whose boards are
+  /// loaded (the first [_boardLimit] Now rows); [on] false stops them all.
+  void _syncLiveWatch({bool on = true}) {
+    final wanted = <String>{
+      if (on)
+        for (final r in _orgRows(DateTime.now()).take(_boardLimit))
+          if ((r.school.id ?? '').isNotEmpty) r.school.id!,
+    };
+    for (final id in _liveSubs.keys.toList()) {
+      if (wanted.contains(id)) continue;
+      _liveSubs.remove(id)?.cancel();
+      _onTheWay.remove(id);
+    }
+    for (final id in wanted) {
+      if (_liveSubs.containsKey(id)) continue;
+      _liveSubs[id] = LiveLocationService.watchSchool(id).listen(
+        (list) {
+          if (!mounted) return;
+          setState(() => _onTheWay[id] = list);
+        },
+        // Optional: without it the row just shows no "on the way" count.
+        onError: (_) {},
+      );
+    }
+  }
+
+  /// People sharing a fresh position for [schoolId] (rechecked on rebuild,
+  /// so a position that went stale drops out on the 30 s tick).
+  int _onTheWayCount(String? schoolId) {
+    final list = schoolId == null ? null : _onTheWay[schoolId];
+    if (list == null) return 0;
+    return list.where((l) => l.isFresh).length;
+  }
+
+  // ---------------------------------------------------------------------
+  // Now (owner dashboard)
+  // ---------------------------------------------------------------------
+
+  Widget _buildDashboard() {
+    final now = DateTime.now();
+    final mobile = context.isMobile;
+    if (!_boardsScheduled) {
+      _boardsScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _boardsScheduled = false;
+        if (mounted && _selectedIndex == 0) {
+          _ensureBoards();
+          _syncLiveWatch();
+        }
+      });
+    }
+
     final padding =
-        context.isMobile
-            ? const EdgeInsets.all(16)
+        mobile
+            ? const EdgeInsets.fromLTRB(12, 12, 12, 20)
             : context.isTablet
-            ? const EdgeInsets.all(20)
-            : const EdgeInsets.all(24);
+            ? const EdgeInsets.fromLTRB(20, 18, 20, 24)
+            : const EdgeInsets.fromLTRB(28, 22, 28, 28);
+
+    final offline =
+        _byUrgency(
+          devices.where((d) => _shownStatus(d) == 'offline'),
+        ).toList();
+    final orgs = _buildOrgsNow(_orgRows(now), now);
+    final scanners = _buildScannersNow();
 
     return SingleChildScrollView(
       padding: padding,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Top bar with welcome banner - Responsive
-          Container(
-            padding: EdgeInsets.symmetric(
-              horizontal:
-                  context.isMobile
-                      ? 12
-                      : context.isTablet
-                      ? 14
-                      : 16,
-              vertical: context.isMobile ? 12 : 14,
-            ),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Theme.of(context).colorScheme.primary,
-                  Theme.of(context).colorScheme.primaryContainer,
-                ],
-              ),
-              borderRadius: BorderRadius.circular(12),
-              boxShadow: [
-                BoxShadow(
-                  color: Theme.of(context).colorScheme.primary.withOpacity(0.2),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1240),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Phones: the app bar already says "Now"; actions sit last.
+              if (!mobile) ...[
+                ZPageHeader(title: 'Now', actions: _dashboardActions()),
+                const SizedBox(height: 16),
               ],
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.2),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Icon(
-                    Icons.person,
-                    color: Colors.white,
-                    size: 20,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
+              ..._buildOfflineAlerts(offline),
+              LayoutBuilder(
+                builder: (context, c) {
+                  if (c.maxWidth < 900) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [orgs, const SizedBox(height: 4), scanners],
+                    );
+                  }
+                  return Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'Welcome back, System Owner!',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize:
-                              context.isMobile
-                                  ? 14
-                                  : context.isTablet
-                                  ? 15
-                                  : 16,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                      SizedBox(height: context.isMobile ? 1 : 2),
-                      Text(
-                        'System Owner - Full Access',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: context.isMobile ? 11 : 12,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
+                      Expanded(flex: 3, child: orgs),
+                      const SizedBox(width: 16),
+                      Expanded(flex: 2, child: scanners),
                     ],
+                  );
+                },
+              ),
+              if (mobile) ...[
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: _dashboardActions(),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Working shortcuts only, as small outlined buttons; rare maintenance
+  /// jobs sit in one overflow menu.
+  List<Widget> _dashboardActions() {
+    final v = T.v;
+    final s = Theme.of(context).colorScheme;
+    final style = OutlinedButton.styleFrom(
+      minimumSize: const Size(0, 36),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+    );
+    return [
+      OutlinedButton.icon(
+        onPressed: _showAddSchoolDialog,
+        style: style,
+        icon: const Icon(Icons.add_rounded, size: 16),
+        label: Text('Add ${v.l(v.org)}'),
+      ),
+      OutlinedButton.icon(
+        onPressed: () => _showDeviceFormDialog(),
+        style: style,
+        icon: const Icon(Icons.fingerprint, size: 16),
+        label: const Text('Add scanner'),
+      ),
+      OutlinedButton.icon(
+        onPressed: () => _goTo(9),
+        style: style,
+        icon: const Icon(Icons.insights_rounded, size: 16),
+        label: const Text('Reports'),
+      ),
+      PopupMenuButton<String>(
+        tooltip: 'Maintenance',
+        icon: Icon(Icons.more_horiz_rounded, color: s.onSurfaceVariant),
+        style: IconButton.styleFrom(
+          fixedSize: const Size(36, 36),
+          minimumSize: const Size(36, 36),
+          side: BorderSide(color: s.outlineVariant),
+        ),
+        onSelected: (value) {
+          if (value == 'periods') _runPeriodsMigration();
+          if (value == 'roles') _runWorkerRolesMigration();
+        },
+        itemBuilder:
+            (context) => [
+              const PopupMenuItem(
+                value: 'periods',
+                child: Text('Migrate period data'),
+              ),
+              PopupMenuItem(
+                value: 'roles',
+                child: Text('Migrate ${v.l(v.worker)} roles'),
+              ),
+            ],
+      ),
+    ];
+  }
+
+  /// Section label with an optional link on the right ("All").
+  Widget _sectionLabel(String title, {VoidCallback? onAll}) {
+    final s = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 6, 0, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: s.onSurfaceVariant,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (onAll != null)
+            TextButton(
+              onPressed: onAll,
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 36),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                textStyle: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              child: const Text('All'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Basalt alert strips for offline scanners (one per scanner, or one
+  /// summary strip when more than three are down).
+  List<Widget> _buildOfflineAlerts(List<Device> offline) {
+    if (offline.isEmpty) return const [];
+    void check() {
+      setState(() => _deviceStatusFilter = 'offline');
+      _goTo(2);
+    }
+
+    if (offline.length > 3) {
+      final names = offline.take(3).map(_deviceTitle).join(', ');
+      return [
+        _alertStrip(
+          title: '${offline.length} scanners offline',
+          meta: '$names…',
+          onCheck: check,
+        ),
+        const SizedBox(height: 10),
+      ];
+    }
+    return [
+      for (final d in offline) ...[
+        _alertStrip(
+          title: '${_deviceTitle(d)} offline',
+          meta: [
+            if (_schoolNameFor(d.schoolId) != null) _schoolNameFor(d.schoolId)!,
+            _seenLabel(_seenOf(d)),
+          ].join(' · '),
+          onCheck: check,
+        ),
+        const SizedBox(height: 10),
+      ],
+    ];
+  }
+
+  Widget _alertStrip({
+    required String title,
+    required String meta,
+    required VoidCallback onCheck,
+  }) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: AppColors.ink,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: const BoxDecoration(
+              color: AppColors.hivis,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.cream,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: IconButton(
-                    icon: const Icon(
-                      Icons.dark_mode,
-                      color: Colors.white,
-                      size: 18,
-                    ),
-                    onPressed: () {},
-                    tooltip: 'Toggle theme',
-                    padding: const EdgeInsets.all(8),
-                    constraints: const BoxConstraints(),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Stack(
-                    children: [
-                      IconButton(
-                        icon: const Icon(
-                          Icons.notifications,
-                          color: Colors.white,
-                          size: 18,
-                        ),
-                        onPressed: () {},
-                        tooltip: 'Notifications',
-                        padding: const EdgeInsets.all(8),
-                        constraints: const BoxConstraints(),
-                      ),
-                      Positioned(
-                        right: 6,
-                        top: 6,
-                        child: Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: Colors.red,
-                            shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white, width: 1),
-                          ),
-                        ),
-                      ),
-                    ],
+                const SizedBox(height: 1),
+                Text(
+                  meta,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.onShellMuted,
+                    fontSize: 12.5,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 16),
-          // Summary cards - Responsive grid
-          LayoutBuilder(
-            builder: (context, constraints) {
-              int crossAxisCount;
-              double aspectRatio;
-              double spacing;
-
-              if (context.isMobile) {
-                crossAxisCount = 2;
-                aspectRatio = 1.2;
-                spacing = 12;
-              } else if (context.isTablet) {
-                crossAxisCount = 3;
-                aspectRatio = 1.1;
-                spacing = 12;
-              } else {
-                crossAxisCount = 6;
-                aspectRatio = 1.0;
-                spacing = 12;
-              }
-
-              return GridView.count(
-                crossAxisCount: crossAxisCount,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                crossAxisSpacing: spacing,
-                mainAxisSpacing: spacing,
-                childAspectRatio: aspectRatio,
-                children: [
-                  _buildSummaryCard(
-                    Icons.business,
-                    'Schools',
-                    '${schools.length}',
-                    Colors.blue,
-                  ),
-                  _buildSummaryCard(
-                    Icons.school,
-                    'Students',
-                    '${students.length}',
-                    Colors.green,
-                  ),
-                  _buildSummaryCard(
-                    Icons.person,
-                    'Admins',
-                    '$adminUsers',
-                    Colors.purple,
-                  ),
-                  _buildSummaryCard(
-                    Icons.fingerprint,
-                    'Devices',
-                    '${devices.length}',
-                    Colors.orange,
-                  ),
-                  _buildSummaryCard(
-                    Icons.check_circle,
-                    'Active',
-                    '$activeDevices',
-                    Colors.green,
-                  ),
-                  _buildSummaryCard(
-                    Icons.link_off,
-                    'Offline',
-                    '$offlineDevices',
-                    Colors.red,
-                  ),
-                ],
-              );
-            },
-          ),
-          SizedBox(height: context.isMobile ? 16 : 24),
-          // Three column section - Responsive layout
-          LayoutBuilder(
-            builder: (context, constraints) {
-              if (context.isMobile) {
-                return Column(
-                  children: [
-                    _buildSchoolsSummaryCard(),
-                    const SizedBox(height: 16),
-                    _buildDeviceStatusCard(),
-                    const SizedBox(height: 16),
-                    _buildQuickActionsCard(),
-                  ],
-                );
-              } else if (context.isTablet) {
-                // Tablet: 2 columns (Schools Summary + Device Status, then Quick Actions)
-                return Column(
-                  children: [
-                    IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(child: _buildSchoolsSummaryCard()),
-                          const SizedBox(width: 12),
-                          Expanded(child: _buildDeviceStatusCard()),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    _buildQuickActionsCard(),
-                  ],
-                );
-              } else {
-                // Desktop: 3 columns
-                return IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(child: _buildSchoolsSummaryCard()),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildDeviceStatusCard()),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildQuickActionsCard()),
-                    ],
-                  ),
-                );
-              }
-            },
-          ),
-          SizedBox(height: context.isMobile ? 16 : 20),
-          // Bottom two column section - Responsive layout
-          LayoutBuilder(
-            builder: (context, constraints) {
-              if (context.isMobile) {
-                return Column(
-                  children: [
-                    _buildRecentActivityCard(),
-                    const SizedBox(height: 16),
-                    _buildDevicesOverviewCard(),
-                  ],
-                );
-              } else {
-                // Tablet and Desktop: side by side
-                return IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(flex: 1, child: _buildRecentActivityCard()),
-                      SizedBox(width: context.isTablet ? 12 : 16),
-                      Expanded(flex: 1, child: _buildDevicesOverviewCard()),
-                    ],
-                  ),
-                );
-              }
-            },
+          const SizedBox(width: 10),
+          ElevatedButton(
+            onPressed: onCheck,
+            style: ElevatedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              textStyle: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            child: const Text('Check'),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildSummaryCard(
-    IconData icon,
-    String label,
-    String value,
-    Color color,
-  ) {
-    // Responsive padding
-    final padding =
-        context.isMobile
-            ? const EdgeInsets.all(12)
-            : context.isTablet
-            ? const EdgeInsets.all(14)
-            : const EdgeInsets.all(16);
-
-    // Responsive font sizes
-    final valueFontSize =
-        context.isMobile
-            ? 20.0
-            : context.isTablet
-            ? 22.0
-            : 24.0;
-    final labelFontSize = context.isMobile ? 11.0 : 12.0;
-    final iconSize = context.isMobile ? 18.0 : 20.0;
-
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
+  /// "Organisations now": one row per organisation with its current shift.
+  Widget _buildOrgsNow(List<_OrgNow> rows, DateTime now) {
+    final v = T.v;
+    final children = <Widget>[
+      _sectionLabel('${v.orgs} now', onAll: schools.isEmpty ? null : () => _goTo(1)),
+    ];
+    if (schools.isEmpty) {
+      children.add(
+        ZEmpty(
+          icon: Icons.apartment_rounded,
+          title: 'No ${v.l(v.orgs)} yet',
+          action: ElevatedButton.icon(
+            onPressed: _showAddSchoolDialog,
+            icon: const Icon(Icons.add_rounded, size: 18),
+            label: Text('Add ${v.l(v.org)}'),
+          ),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                padding: EdgeInsets.all(context.isMobile ? 6 : 8),
-                decoration: BoxDecoration(
-                  color: color.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(icon, color: color, size: iconSize),
+      );
+    } else {
+      final shown = rows.take(_boardLimit).toList();
+      children.add(
+        ZListCard(
+          children: [
+            for (final r in shown)
+              KeyedSubtree(
+                key: ValueKey('now-${r.school.id ?? r.school.name}'),
+                child: _buildOrgNowRow(r, now),
               ),
-              Icon(
-                Icons.show_chart,
-                color: Theme.of(context).colorScheme.outline,
-                size: 16,
-              ),
-            ],
-          ),
-          SizedBox(height: context.isMobile ? 8 : 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                value,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface,
-                  fontSize: valueFontSize,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: -0.5,
-                  height: 1.0,
+            if (rows.length > shown.length)
+              InkWell(
+                onTap: () => _goTo(1),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  child: Text(
+                    '+${rows.length - shown.length} more',
+                    style: TextStyle(color: zMeta(context), fontSize: 13),
+                  ),
                 ),
               ),
-              SizedBox(height: context.isMobile ? 2 : 4),
-              Text(
-                label,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontSize: labelFontSize,
-                  fontWeight: FontWeight.w500,
-                  height: 1.2,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSchoolsSummaryCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
+          ],
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.05),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.business,
-                color: Theme.of(context).colorScheme.primary,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                'Schools Summary',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          SizedBox(
-            height: 180,
-            child:
-                students.isEmpty && users.isEmpty && devices.isEmpty
-                    ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.pie_chart_outline,
-                            color: Theme.of(context).colorScheme.outline,
-                            size: 48,
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            'No data available',
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.outline,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                    : PieChart(
-                      PieChartData(
-                        sections: [
-                          if (students.isNotEmpty)
-                            PieChartSectionData(
-                              value: students.length.toDouble(),
-                              color: Colors.blue,
-                              title: '${students.length}',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          if (users
-                              .where((u) => AuthRoles.isSchoolAdmin(u.role))
-                              .isNotEmpty)
-                            PieChartSectionData(
-                              value:
-                                  users
-                                      .where(
-                                        (u) => AuthRoles.isSchoolAdmin(u.role),
-                                      )
-                                      .length
-                                      .toDouble(),
-                              color: Colors.purple,
-                              title:
-                                  '${users.where((u) => AuthRoles.isSchoolAdmin(u.role)).length}',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          if (devices.isNotEmpty)
-                            PieChartSectionData(
-                              value: devices.length.toDouble(),
-                              color: Colors.orange,
-                              title: '${devices.length}',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                        ],
-                        centerSpaceRadius: 50,
-                        sectionsSpace: 2,
-                      ),
-                    ),
-          ),
-          SizedBox(height: context.isMobile ? 12 : 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              _buildLegendItem(Colors.blue, 'Students', students.length),
-              _buildLegendItem(
-                Colors.purple,
-                'Admins',
-                users.where((u) => AuthRoles.isSchoolAdmin(u.role)).length,
-              ),
-              _buildLegendItem(Colors.orange, 'Devices', devices.length),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Center(
-            child: Text(
-              '${schools.length} Total Schools',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
+      );
+      // Nobody works a shift today: teach the next step.
+      if (rows.every((r) => r.shift == null)) {
+        children.add(
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: OutlinedButton.icon(
+                onPressed: () => _goTo(6),
+                icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                label: Text('Set up ${v.l(v.shifts)}'),
               ),
             ),
           ),
-        ],
-      ),
+        );
+      }
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
     );
   }
 
-  Widget _buildDeviceStatusCard() {
-    final activeDevices = devices.where((d) => d.status == 'active').length;
-    final offlineDevices = devices.where((d) => d.status == 'offline').length;
-    final maintenanceDevices =
-        devices.where((d) => d.status == 'maintenance').length;
-    final total = devices.length;
-    final onlinePercent = total > 0 ? (activeDevices / total * 100) : 0;
+  Widget _buildOrgNowRow(_OrgNow row, DateTime now) {
+    final s = Theme.of(context).colorScheme;
+    final meta = zMeta(context);
+    final shift = row.shift;
+    final key = shift == null ? null : _boardKey(shift, now);
+    final board = key == null ? null : _boards[key];
+    final failed = key != null && _boardsFailed.contains(key);
+    final waiting =
+        shift != null && shift.id != null && board == null && !failed;
+    final notStarted =
+        board != null && row.phase == 1 && board.clockIns.isEmpty;
+    final mono = AppTheme.mono(fontSize: 12.5, color: s.onSurface);
 
-    // Responsive padding
-    final padding =
-        context.isMobile
-            ? const EdgeInsets.all(12)
-            : context.isTablet
-            ? const EdgeInsets.all(14)
-            : const EdgeInsets.all(16);
-
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
+    // Meta line: "Day shift · 06:00–14:00" or "No shift today".
+    final metaSpans = <InlineSpan>[];
+    if (shift == null) {
+      metaSpans.add(TextSpan(text: 'No ${T.v.l(T.v.shift)} today'));
+    } else {
+      final t = shift.effectiveTimesFor(now);
+      final name = (shift.name ?? '').trim();
+      metaSpans.add(TextSpan(text: name.isEmpty ? T.v.shift : name));
+      if (t.startTime != null) {
+        metaSpans.add(const TextSpan(text: ' · '));
+        metaSpans.add(
+          TextSpan(
+            text:
+                t.endTime == null
+                    ? t.startTime
+                    : '${t.startTime}–${t.endTime}',
+            style: AppTheme.mono(fontSize: 12, color: meta),
           ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
+        );
+      }
+    }
+    // "· 3 on the way": people sharing their position ("On my way").
+    final onTheWay = _onTheWayCount(row.school.id);
+    if (onTheWay > 0) {
+      metaSpans.add(const TextSpan(text: ' · '));
+      metaSpans.add(
+        TextSpan(
+          text: '$onTheWay on the way',
+          style: AppTheme.mono(fontSize: 12, color: s.onSurface),
+        ),
+      );
+    }
+
+    // Trailing counts: "38 in · 4 late · 6 out".
+    Widget? counts;
+    if (board != null) {
+      if (board.total == 0) {
+        counts = Text(
+          'No ${T.v.l(T.v.people)}',
+          style: TextStyle(color: meta, fontSize: 12.5),
+        );
+      } else if (notStarted) {
+        counts = Text('${board.total} expected', style: mono);
+      } else {
+        final sep = TextSpan(text: ' · ', style: TextStyle(color: meta));
+        counts = Text.rich(
+          TextSpan(
+            style: mono,
             children: [
-              Icon(
-                Icons.fingerprint,
-                color: Theme.of(context).colorScheme.primary,
-                size: 20,
+              TextSpan(text: '${board.onSite} in'),
+              sep,
+              TextSpan(
+                text: '${board.late} late',
+                style:
+                    board.late > 0
+                        ? const TextStyle(color: AppColors.orangeDeep)
+                        : TextStyle(color: meta),
               ),
-              const SizedBox(width: 8),
-              Text(
-                'Device Status',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                ),
+              sep,
+              TextSpan(
+                text: '${board.notIn} out',
+                style:
+                    board.notIn > 0
+                        ? const TextStyle(color: AppColors.orangeAction)
+                        : TextStyle(color: meta),
               ),
             ],
           ),
-          const SizedBox(height: 24),
-          SizedBox(
-            height: 180,
-            child:
-                devices.isEmpty
-                    ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.pie_chart_outline,
-                            color: Theme.of(context).colorScheme.outline,
-                            size: 48,
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            'No devices',
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.outline,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                    : PieChart(
-                      PieChartData(
-                        sections: [
-                          if (activeDevices > 0)
-                            PieChartSectionData(
-                              value: activeDevices.toDouble(),
-                              color: Colors.green,
-                              title: '$activeDevices',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          if (offlineDevices > 0)
-                            PieChartSectionData(
-                              value: offlineDevices.toDouble(),
-                              color: Colors.red,
-                              title: '$offlineDevices',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          if (maintenanceDevices > 0)
-                            PieChartSectionData(
-                              value: maintenanceDevices.toDouble(),
-                              color: Colors.orange,
-                              title: '$maintenanceDevices',
-                              radius: 60,
-                              titleStyle: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                        ],
-                        centerSpaceRadius: 40,
-                        sectionsSpace: 2,
-                      ),
+          maxLines: 1,
+        );
+      }
+    } else if (waiting) {
+      counts = _skeleton(width: 96, height: 10);
+    } else if (failed) {
+      counts = Text('—', style: mono);
+    }
+
+    Widget? bar;
+    if (board != null && board.total > 0) {
+      bar =
+          notStarted
+              ? _stackBar(0, 0, 0)
+              : _stackBar(board.onSite, board.late, board.notIn);
+    } else if (waiting) {
+      bar = _stackBar(0, 0, 0);
+    }
+
+    return InkWell(
+      onTap: () => _showSchoolDetails(row.school),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    row.school.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: s.onSurface,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w500,
                     ),
-          ),
-          const SizedBox(height: 12),
-          Center(
-            child: Text(
-              '${onlinePercent.toStringAsFixed(0)}% Online',
-              style: const TextStyle(
-                color: Colors.green,
-                fontSize: 14,
-                fontWeight: FontWeight.bold,
-              ),
+                  ),
+                ),
+                if (counts != null) ...[const SizedBox(width: 10), counts],
+              ],
             ),
-          ),
-          SizedBox(height: context.isMobile ? 8 : 12),
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _buildStatusLegend(Colors.green, 'Active', activeDevices),
-              const SizedBox(height: 4),
-              _buildStatusLegend(Colors.red, 'Offline', offlineDevices),
-              const SizedBox(height: 4),
-              _buildStatusLegend(
-                Colors.orange,
-                'Maintenance',
-                maintenanceDevices,
-              ),
-            ],
-          ),
-        ],
+            const SizedBox(height: 2),
+            Text.rich(
+              TextSpan(children: metaSpans),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: meta, fontSize: 12.5),
+            ),
+            if (bar != null) ...[const SizedBox(height: 8), bar],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildQuickActionsCard() {
-    // Responsive padding
-    final padding =
-        context.isMobile
-            ? const EdgeInsets.all(12)
-            : context.isTablet
-            ? const EdgeInsets.all(14)
-            : const EdgeInsets.all(16);
-
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
+  /// Thin stacked bar: on time (ink) · late (orangeMid) · not in (orange).
+  Widget _stackBar(int onSite, int late, int notIn) {
+    final s = Theme.of(context).colorScheme;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(3),
+      child: SizedBox(
+        height: 6,
+        child: ColoredBox(
+          color: s.surfaceContainer,
+          child: Row(
             children: [
-              Icon(
-                Icons.bolt,
-                color: Theme.of(context).colorScheme.primary,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                'Quick Actions',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
+              if (onSite > 0)
+                Expanded(
+                  flex: onSite,
+                  child: const ColoredBox(color: AppColors.ink),
                 ),
-              ),
+              if (late > 0)
+                Expanded(
+                  flex: late,
+                  child: const ColoredBox(color: AppColors.orangeMid),
+                ),
+              if (notIn > 0)
+                Expanded(
+                  flex: notIn,
+                  child: const ColoredBox(color: AppColors.orangeAction),
+                ),
+              if (onSite + late + notIn == 0) const Spacer(),
             ],
           ),
-          const SizedBox(height: 16),
-          _buildQuickActionButton(
-            Icons.people,
-            'Manage Users',
-            Colors.blue,
-            () {},
-          ),
-          const SizedBox(height: 8),
-          _buildQuickActionButton(
-            Icons.settings,
-            'System Settings',
-            Colors.green,
-            () {},
-          ),
-          const SizedBox(height: 8),
-          _buildQuickActionButton(
-            Icons.bar_chart,
-            'View Reports',
-            Colors.orange,
-            () {},
-          ),
-          const SizedBox(height: 8),
-          _buildQuickActionButton(
-            Icons.cloud_upload,
-            'Backup Data',
-            Colors.purple,
-            () {},
-          ),
-          const SizedBox(height: 8),
-          _buildQuickActionButton(
-            Icons.swap_horiz,
-            'Migrate period data',
-            Colors.teal,
-            _runPeriodsMigration,
-          ),
-          const SizedBox(height: 8),
-          _buildQuickActionButton(
-            Icons.assignment_ind_outlined,
-            'Migrate worker roles',
-            Colors.deepPurple,
-            _runWorkerRolesMigration,
-          ),
-        ],
+        ),
       ),
+    );
+  }
+
+  Widget _skeleton({required double width, required double height}) {
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(4),
+      ),
+    );
+  }
+
+  /// Compact scanners list: offline first, at most five rows.
+  Widget _buildScannersNow() {
+    const shown = 5;
+    final list = _byUrgency(devices);
+    final children = <Widget>[
+      _sectionLabel('Scanners', onAll: devices.isEmpty ? null : () => _goTo(2)),
+    ];
+    if (devices.isEmpty) {
+      children.add(
+        ZEmpty(
+          icon: Icons.fingerprint,
+          title: 'No scanners yet',
+          action: OutlinedButton.icon(
+            onPressed: () => _showDeviceFormDialog(),
+            icon: const Icon(Icons.add_rounded, size: 18),
+            label: const Text('Add scanner'),
+          ),
+        ),
+      );
+    } else {
+      children.add(
+        ZListCard(
+          children: [
+            for (final d in list.take(shown))
+              KeyedSubtree(
+                key: ValueKey('scan-${d.id ?? d.deviceId}'),
+                child: _buildScannerNowRow(d),
+              ),
+            if (list.length > shown)
+              InkWell(
+                onTap: () => _goTo(2),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  child: Text(
+                    '+${list.length - shown} more',
+                    style: TextStyle(color: zMeta(context), fontSize: 13),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
+    );
+  }
+
+  Widget _buildScannerNowRow(Device device) {
+    return ZListRow(
+      onTap: () => _goTo(2),
+      title: _deviceTitle(device),
+      subtitleWidget: _scannerMeta(device),
+      trailing: Padding(
+        padding: const EdgeInsets.only(right: 6),
+        child: _ScannerStatus(
+          status: _shownStatus(device),
+          seen: _seenOf(device),
+        ),
+      ),
+    );
+  }
+
+  /// One meta line: `Organisation · location · No pin · ID(mono)`.
+  Widget _scannerMeta(
+    Device device, {
+    bool withLocation = false,
+    bool withPin = false,
+  }) {
+    final s = Theme.of(context).colorScheme;
+    final hasName = (device.deviceName ?? '').trim().isNotEmpty;
+    final location = (device.location ?? '').trim();
+    final parts = <InlineSpan>[];
+    void add(InlineSpan span) {
+      if (parts.isNotEmpty) parts.add(const TextSpan(text: ' · '));
+      parts.add(span);
+    }
+
+    add(TextSpan(text: _schoolNameFor(device.schoolId) ?? 'Unassigned'));
+    if (withLocation && location.isNotEmpty) add(TextSpan(text: location));
+    // No check-in point yet: attendees get no map / travel time for it.
+    if (withPin && !device.hasPin) add(const TextSpan(text: 'No pin'));
+    if (hasName) {
+      add(
+        TextSpan(
+          text: device.deviceId,
+          style: AppTheme.mono(fontSize: 12, color: s.onSurfaceVariant),
+        ),
+      );
+    }
+    return Text.rich(
+      TextSpan(children: parts),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(fontSize: 12.5, color: s.onSurfaceVariant, height: 1.3),
     );
   }
 
@@ -1379,12 +1546,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       context: context,
       builder:
           (ctx) => AlertDialog(
-            title: const Text('Migrate worker roles'),
-            content: const Text(
-              'Promote legacy free-form role labels on workers (e.g. "Nurse", '
-              '"Administrator") into proper Role records and set every worker\'s '
-              'roleId field. Safe to run more than once.',
-            ),
+            title: Text('Migrate ${T.v.l(T.v.worker)} roles?'),
+            content: const Text('Safe to run again.'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -1400,7 +1563,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     if (confirmed != true) return;
 
     messenger.showSnackBar(
-      const SnackBar(content: Text('Running role migration...')),
+      const SnackBar(content: Text('Migrating roles…')),
     );
     try {
       final summary = await FirebaseService.migrateRoleStringsToRoleIds();
@@ -1408,9 +1571,9 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            'Created ${summary['rolesCreated']} role(s), '
-            'migrated ${summary['workersMigrated']} worker(s), '
-            'skipped ${summary['workersSkipped']}.',
+            '${summary['rolesCreated']} roles · '
+            '${summary['workersMigrated']} moved · '
+            '${summary['workersSkipped']} skipped',
           ),
         ),
       );
@@ -1429,12 +1592,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       context: context,
       builder:
           (ctx) => AlertDialog(
-            title: const Text('Migrate period data'),
-            content: const Text(
-              'Seed default Sessions from each school\'s legacy morning/afternoon '
-              'times and move students\' period values onto sessionIds. Safe to run '
-              'more than once.',
-            ),
+            title: const Text('Migrate period data?'),
+            content: const Text('Safe to run again.'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -1450,7 +1609,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     if (confirmed != true) return;
 
     messenger.showSnackBar(
-      const SnackBar(content: Text('Running migration...')),
+      const SnackBar(content: Text('Migrating…')),
     );
     try {
       final summary = await FirebaseService.migrateSchoolPeriodsToSessions();
@@ -1458,9 +1617,9 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            'Migrated ${summary['schools']} schools, '
-            'created ${summary['sessions']} sessions, '
-            'updated ${summary['students']} students.',
+            '${summary['schools']} ${T.v.l(T.v.orgs)} · '
+            '${summary['sessions']} ${T.v.l(T.v.shifts)} · '
+            '${summary['students']} ${T.v.l(T.v.members)}',
           ),
         ),
       );
@@ -1471,529 +1630,19 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     }
   }
 
-  Widget _buildQuickActionButton(
-    IconData icon,
-    String label,
-    Color color,
-    VoidCallback onTap,
-  ) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainer,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: Theme.of(context).colorScheme.outlineVariant,
-              width: 1,
-            ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: color.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Icon(icon, color: color, size: 16),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-              Icon(
-                Icons.arrow_forward_ios,
-                color: Theme.of(context).colorScheme.outline,
-                size: 12,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+  // Organisations filter: 0 all · 1 with scanners · 2 no scanner · 3 no location.
+  int _schoolFilter = 0;
 
-  Widget _buildRecentActivityCard() {
-    // Responsive padding
-    final padding =
-        context.isMobile
-            ? const EdgeInsets.all(12)
-            : context.isTablet
-            ? const EdgeInsets.all(14)
-            : const EdgeInsets.all(16);
+  static bool _schoolHasLocation(School s) =>
+      (s.address?.trim().isNotEmpty ?? false) ||
+      (s.city?.trim().isNotEmpty ?? false);
 
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    Icons.access_time,
-                    color: Theme.of(context).colorScheme.primary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Recent Activity',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-              TextButton(
-                onPressed: () {},
-                child: Text(
-                  'View All',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ...recentActivity
-              .map((activity) => _buildActivityItem(activity))
-              .toList(),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActivityItem(Map<String, dynamic> activity) {
-    final name = activity['studentName'] ?? 'Unknown';
-    final id = activity['studentId'] ?? '';
-    final initial = name.isNotEmpty ? name[0].toUpperCase() : '?';
-    final colors = [Colors.blue, Colors.green, Colors.orange, Colors.purple];
-    final color = colors[id.hashCode % colors.length];
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: color,
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: color.withOpacity(0.3),
-                  blurRadius: 6,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-            ),
-            child: Center(
-              child: Text(
-                initial,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  name,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 1),
-                Text(
-                  'ID: $id',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 10,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  Colors.green.withOpacity(0.2),
-                  Colors.green.withOpacity(0.15),
-                ],
-              ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: Colors.green.withOpacity(0.3),
-                width: 1,
-              ),
-            ),
-            child: const Text(
-              'Active',
-              style: TextStyle(
-                color: Colors.green,
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDevicesOverviewCard() {
-    final activeDevices = devices.where((d) => d.status == 'active').length;
-    final offlineDevices = devices.where((d) => d.status == 'offline').length;
-
-    // Responsive padding
-    final padding =
-        context.isMobile
-            ? const EdgeInsets.all(12)
-            : context.isTablet
-            ? const EdgeInsets.all(14)
-            : const EdgeInsets.all(16);
-
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    Icons.laptop,
-                    color: Theme.of(context).colorScheme.primary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Devices Overview',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-              TextButton(
-                onPressed: () {},
-                child: Text(
-                  'Manage',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _buildDeviceSummaryCard(
-                  Colors.blue,
-                  Icons.laptop,
-                  '${devices.length}',
-                  'Total',
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _buildDeviceSummaryCard(
-                  Colors.green,
-                  Icons.check_circle,
-                  '$activeDevices',
-                  'Active',
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _buildDeviceSummaryCard(
-                  Colors.red,
-                  Icons.link_off,
-                  '$offlineDevices',
-                  'Offline',
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ...devices
-              .take(2)
-              .map((device) => _buildDeviceListItem(device))
-              .toList(),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDeviceSummaryCard(
-    Color color,
-    IconData icon,
-    String value,
-    String label,
-  ) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, color: color, size: 20),
-          const SizedBox(height: 8),
-          Text(
-            value,
-            style: TextStyle(
-              color: color,
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              height: 1.0,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-              fontSize: 11,
-              height: 1.2,
-            ),
-            textAlign: TextAlign.center,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDeviceListItem(Device device) {
-    final isActive = device.status == 'active';
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(6),
-            decoration: BoxDecoration(
-              color: Colors.orange.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: const Icon(
-              Icons.fingerprint,
-              color: Colors.orange,
-              size: 16,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  device.deviceId,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 12,
-                  ),
-                ),
-                if (device.deviceName != null) ...[
-                  const SizedBox(height: 1),
-                  Text(
-                    device.deviceName!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 10,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(
-              color: isActive ? Colors.green : Colors.red,
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: (isActive ? Colors.green : Colors.red).withOpacity(
-                    0.5,
-                  ),
-                  blurRadius: 4,
-                  spreadRadius: 1,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors:
-                    isActive
-                        ? [
-                          Colors.green.withOpacity(0.2),
-                          Colors.green.withOpacity(0.15),
-                        ]
-                        : [
-                          Colors.red.withOpacity(0.2),
-                          Colors.red.withOpacity(0.15),
-                        ],
-              ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: (isActive ? Colors.green : Colors.red).withOpacity(0.3),
-                width: 1,
-              ),
-            ),
-            child: Text(
-              isActive ? 'Active' : 'Offline',
-              style: TextStyle(
-                color: isActive ? Colors.green : Colors.red,
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLegendItem(Color color, String label, int count) {
-    return Row(
-      children: [
-        Container(
-          width: 12,
-          height: 12,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        ),
-        const SizedBox(width: 4),
-        Text(
-          '$label ($count)',
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-            fontSize: 10,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStatusLegend(Color color, String label, int count) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: Row(
-        children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            '$label ($count)',
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  static String _count(int n, String one, String many) =>
+      '$n ${n == 1 ? one : many}';
 
   Widget _buildSchoolsView() {
     // Filter schools based on search query
-    final filteredSchools =
+    final searchedSchools =
         _searchQuery.isEmpty
             ? schools
             : schools.where((school) {
@@ -2004,562 +1653,272 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   (school.phone?.contains(query) ?? false);
             }).toList();
 
-    // Calculate device counts per school
-    final Map<String, int> deviceCounts = {};
-    final Map<String, int> activeDeviceCounts = {};
-    for (var device in devices) {
+    // Scanners per organisation.
+    final Map<String, List<Device>> devicesByOrg = {};
+    for (final device in devices) {
       if (device.schoolId != null) {
-        deviceCounts[device.schoolId!] =
-            (deviceCounts[device.schoolId!] ?? 0) + 1;
-        if (device.status == 'active') {
-          activeDeviceCounts[device.schoolId!] =
-              (activeDeviceCounts[device.schoolId!] ?? 0) + 1;
-        }
+        devicesByOrg.putIfAbsent(device.schoolId!, () => []).add(device);
       }
     }
+
+    int devicesOf(School s) => devicesByOrg[s.id ?? '']?.length ?? 0;
+    final withDevices = schools.where((s) => devicesOf(s) > 0).length;
+    final noDevices = schools.length - withDevices;
+    final missingLocation = schools.where((s) => !_schoolHasLocation(s)).length;
+
+    final filteredSchools =
+        searchedSchools.where((s) {
+          switch (_schoolFilter) {
+            case 1:
+              return devicesOf(s) > 0;
+            case 2:
+              return devicesOf(s) == 0;
+            case 3:
+              return !_schoolHasLocation(s);
+            default:
+              return true;
+          }
+        }).toList();
 
     // Responsive padding
     final padding =
         context.isMobile
-            ? const EdgeInsets.all(16)
-            : context.isTablet
-            ? const EdgeInsets.all(20)
-            : const EdgeInsets.all(24);
+            ? const EdgeInsets.fromLTRB(16, 14, 16, 16)
+            : const EdgeInsets.fromLTRB(22, 18, 22, 20);
+    final v = T.v;
+    final addOrgLabel = 'Add ${v.l(v.org)}';
 
-    return Stack(
-      children: [
-        SingleChildScrollView(
-          padding: padding,
+    final search = TextField(
+      controller: _schoolSearch,
+      onChanged: (value) => setState(() => _searchQuery = value),
+      decoration: InputDecoration(
+        hintText: 'Search name, place or email',
+        prefixIcon: const Icon(Icons.search_rounded),
+        suffixIcon:
+            _searchQuery.isNotEmpty
+                ? IconButton(
+                  icon: const Icon(Icons.close_rounded),
+                  tooltip: 'Clear search',
+                  onPressed: () {
+                    _schoolSearch.clear();
+                    setState(() => _searchQuery = '');
+                  },
+                )
+                : null,
+      ),
+    );
+    final chips = ZFilterChips(
+      labels: const ['All', 'With scanners', 'No scanner', 'No location'],
+      counts: [schools.length, withDevices, noDevices, missingLocation],
+      selected: _schoolFilter,
+      onSelected: (i) => setState(() => _schoolFilter = i),
+    );
+
+    return SingleChildScrollView(
+      padding: padding,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1240),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Header
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Schools Management',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                      fontSize: context.isMobile ? 24 : 28,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.refresh,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
+              ZPageHeader(
+                title: v.orgs,
+                actions: [
+                  OutlinedButton.icon(
                     onPressed: () => _loadData(),
-                    tooltip: 'Refresh',
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('Refresh'),
+                  ),
+                  ElevatedButton.icon(
+                    onPressed: () => _showAddSchoolDialog(),
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: Text(addOrgLabel),
                   ),
                 ],
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 14),
 
-              // Manage Schools Card
-              Container(
-                padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.primary,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: Theme.of(context).colorScheme.primary,
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.2),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.school,
-                        color: Colors.white,
-                        size: 40,
-                      ),
-                    ),
-                    const SizedBox(width: 20),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Manage Schools',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Create, view, and manage all schools in the system',
-                            style: TextStyle(
-                              color: Colors.white.withOpacity(0.7),
-                              fontSize: 14,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (!context.isMobile) ...[
-                      const SizedBox(width: 20),
-                      _buildStatCard(
-                        Icons.business,
-                        '${schools.length}',
-                        'Schools',
-                        Colors.green,
-                      ),
+              // Phones: search gets its own full-width line, chips below.
+              // Wide screens: search and chips share one line.
+              LayoutBuilder(
+                builder: (context, c) {
+                  if (c.maxWidth < 900) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [search, const SizedBox(height: 10), chips],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(flex: 5, child: search),
                       const SizedBox(width: 12),
-                      _buildStatCard(
-                        Icons.fingerprint,
-                        '${devices.length}',
-                        'Devices',
-                        Colors.blue,
-                      ),
+                      Flexible(flex: 6, child: chips),
                     ],
-                  ],
-                ),
+                  );
+                },
               ),
-              if (context.isMobile) ...[
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _buildStatCard(
-                        Icons.business,
-                        '${schools.length}',
-                        'Schools',
-                        Colors.green,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: _buildStatCard(
-                        Icons.fingerprint,
-                        '${devices.length}',
-                        'Devices',
-                        Colors.blue,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-              const SizedBox(height: 24),
+              const SizedBox(height: 12),
 
-              // Search Bar
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: Theme.of(context).colorScheme.outlineVariant,
-                    width: 1,
-                  ),
-                ),
-                child: TextField(
-                  onChanged: (value) => setState(() => _searchQuery = value),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                  ),
-                  decoration: InputDecoration(
-                    hintText: 'Search schools by name, city, or country...',
-                    hintStyle: TextStyle(
-                      color: Theme.of(context).colorScheme.outline,
-                    ),
-                    border: InputBorder.none,
-                    prefixIcon: Icon(
-                      Icons.search,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                    suffixIcon:
-                        _searchQuery.isNotEmpty
-                            ? IconButton(
-                              icon: Icon(
-                                Icons.clear,
-                                color:
-                                    Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
-                              ),
-                              onPressed:
-                                  () => setState(() => _searchQuery = ''),
-                            )
-                            : null,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 24),
-
-              // Schools List
+              // Organisations list
               if (filteredSchools.isEmpty)
-                Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(40),
-                    child: Column(
-                      children: [
-                        Icon(
-                          Icons.school_outlined,
-                          size: 64,
-                          color: Theme.of(context).colorScheme.outline,
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          _searchQuery.isEmpty
-                              ? 'No schools found'
-                              : 'No schools match your search',
-                          style: TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                            fontSize: 16,
+                ZEmpty(
+                  icon: Icons.apartment_rounded,
+                  title:
+                      schools.isEmpty ? 'No ${v.l(v.orgs)} yet' : 'No matches',
+                  action:
+                      schools.isEmpty
+                          ? ElevatedButton.icon(
+                            onPressed: () => _showAddSchoolDialog(),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: Text(addOrgLabel),
+                          )
+                          : OutlinedButton(
+                            onPressed: () {
+                              _schoolSearch.clear();
+                              setState(() {
+                                _searchQuery = '';
+                                _schoolFilter = 0;
+                              });
+                            },
+                            child: const Text('Show all'),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
                 )
               else
-                ...filteredSchools.map((school) {
-                  final schoolDevices = deviceCounts[school.id ?? ''] ?? 0;
-                  final activeDevices =
-                      activeDeviceCounts[school.id ?? ''] ?? 0;
+                ZListCard(
+                  children: [
+                    for (final school in filteredSchools)
+                      KeyedSubtree(
+                        key: ValueKey(school.id ?? school.name),
+                        child: _buildSchoolCard(
+                          school,
+                          devicesByOrg[school.id ?? ''] ?? const [],
+                        ),
+                      ),
+                  ],
+                ),
 
-                  return _buildSchoolCard(school, schoolDevices, activeDevices);
-                }).toList(),
-
-              const SizedBox(height: 100), // Space for FAB
+              const SizedBox(height: 16),
             ],
           ),
         ),
-
-        // Floating Action Button
-        Positioned(
-          bottom: context.isMobile ? 20 : 30,
-          right: context.isMobile ? 20 : 30,
-          child: FloatingActionButton.extended(
-            onPressed: () => _showAddSchoolDialog(),
-            backgroundColor: Theme.of(context).colorScheme.primary,
-            icon: const Icon(Icons.add, color: Colors.white),
-            label: const Text(
-              'Add School',
-              style: TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ),
-      ],
+      ),
     );
   }
 
-  Widget _buildStatCard(
-    IconData icon,
-    String value,
-    String label,
-    Color color,
-  ) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
+  /// One organisation row: name · `place · N scanners · CODE` · one status
+  /// tag · one overflow menu (edit, delete). Row tap opens the details.
+  Widget _buildSchoolCard(School school, List<Device> orgDevices) {
+    final scheme = Theme.of(context).colorScheme;
+    final compact = zIsCompact(context);
+    final location = [
+      school.address,
+      school.city,
+    ].where((p) => p != null && p.trim().isNotEmpty).join(', ');
+
+    final parts = <InlineSpan>[];
+    void add(InlineSpan span) {
+      if (parts.isNotEmpty) parts.add(const TextSpan(text: ' · '));
+      parts.add(span);
+    }
+
+    add(
+      location.isNotEmpty
+          ? TextSpan(text: location)
+          : TextSpan(
+            text: 'No location',
+            style: TextStyle(
+              color: ZToneColors.of(context, ZTone.warn).fg,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+    );
+    add(TextSpan(text: _count(orgDevices.length, 'scanner', 'scanners')));
+    if (school.code?.trim().isNotEmpty ?? false) {
+      add(
+        TextSpan(
+          text: school.code!.trim(),
+          style: AppTheme.mono(fontSize: 12, color: scheme.onSurfaceVariant),
         ),
+      );
+    }
+
+    // One single-hue status tag (scanner status from the heartbeat).
+    final offline =
+        orgDevices.where((d) => _shownStatus(d) == 'offline').length;
+    final Widget tag;
+    if (!school.isActive) {
+      tag = const ZTag('Inactive');
+    } else if (orgDevices.isEmpty) {
+      tag = const ZTag('No scanner', tone: ZTone.warn);
+    } else if (!_statusReady) {
+      tag = const ZTag('Checking');
+    } else if (offline > 0) {
+      tag = ZTag('$offline offline', tone: ZTone.bad);
+    } else {
+      tag = const ZTag('Online', tone: ZTone.good);
+    }
+
+    void open() => _showSchoolDetails(school);
+
+    final menu = PopupMenuButton<String>(
+      tooltip: 'More',
+      icon: Icon(Icons.more_horiz_rounded, color: scheme.onSurfaceVariant),
+      style: IconButton.styleFrom(
+        fixedSize: const Size(36, 36),
+        minimumSize: const Size(36, 36),
       ),
-      child: Row(
+      onSelected: (value) {
+        if (value == 'edit') _showEditSchoolDialog(school);
+        if (value == 'delete') _showDeleteSchoolDialog(school);
+      },
+      itemBuilder:
+          (context) => [
+            const PopupMenuItem(
+              value: 'edit',
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: Icon(Icons.edit_outlined),
+                title: Text('Edit'),
+              ),
+            ),
+            PopupMenuItem(
+              value: 'delete',
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                title: Text(
+                  'Delete',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            ),
+          ],
+    );
+
+    return ZListRow(
+      onTap: open,
+      leading: ZAvatar(school.name, size: compact ? 34 : 36),
+      title: school.name,
+      subtitleWidget: Text.rich(
+        TextSpan(
+          style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+          children: parts,
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: color, size: 24),
-          const SizedBox(width: 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                value,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(
-                label,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontSize: 12,
-                ),
-              ),
-            ],
-          ),
-        ],
+        children: [tag, const SizedBox(width: 2), menu],
       ),
     );
-  }
-
-  Widget _buildSchoolCard(
-    School school,
-    int deviceCount,
-    int activeDeviceCount,
-  ) {
-    final initial = school.name.isNotEmpty ? school.name[0].toUpperCase() : '?';
-    final colors = [
-      Colors.teal,
-      Colors.blue,
-      Colors.green,
-      Colors.orange,
-      Colors.purple,
-    ];
-    final color = colors[school.id.hashCode % colors.length];
-
-    // Parse address for location display
-    String location = school.address ?? 'No location';
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.05),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Avatar
-          Container(
-            width: 60,
-            height: 60,
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.2),
-              shape: BoxShape.circle,
-            ),
-            child: Center(
-              child: Text(
-                initial,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 16),
-
-          // School Info
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  school.name,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                if (school.code != null) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    school.code!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 13,
-                      fontStyle: FontStyle.italic,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.location_on,
-                      size: 16,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        location,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                if (school.email != null) ...[
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.email,
-                        size: 16,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          school.email!,
-                          style: TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.fingerprint,
-                      size: 16,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      deviceCount == 0
-                          ? '0 devices'
-                          : '$deviceCount device${deviceCount > 1 ? 's' : ''} â€¢ $activeDeviceCount active',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          // Actions
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              PopupMenuButton<String>(
-                icon: Icon(
-                  Icons.more_vert,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-                color: Colors.white,
-                onSelected: (value) {
-                  if (value == 'edit') {
-                    _showEditSchoolDialog(school);
-                  } else if (value == 'delete') {
-                    _showDeleteSchoolDialog(school);
-                  }
-                },
-                itemBuilder:
-                    (context) => [
-                      PopupMenuItem(
-                        value: 'edit',
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.edit,
-                              color:
-                                  Theme.of(
-                                    context,
-                                  ).colorScheme.onSurfaceVariant,
-                              size: 18,
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Edit',
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.onSurface,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'delete',
-                        child: Row(
-                          children: [
-                            Icon(Icons.delete, color: Colors.red, size: 18),
-                            SizedBox(width: 8),
-                            Text('Delete', style: TextStyle(color: Colors.red)),
-                          ],
-                        ),
-                      ),
-                    ],
-              ),
-              if (school.phone != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  school.phone!,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-              if (school.createdAt != null) ...[
-                const SizedBox(height: 4),
-                Text(
-                  'Updated: ${_formatDate(school.createdAt!)}',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.outline,
-                    fontSize: 11,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 12),
-              ElevatedButton.icon(
-                onPressed:
-                    () => _showSchoolDetails(
-                      school,
-                      deviceCount,
-                      activeDeviceCount,
-                    ),
-                icon: const Icon(Icons.visibility, size: 16),
-                label: const Text('View'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _formatDate(DateTime date) {
-    return '${date.month}/${date.day}/${date.year}';
   }
 
   void _showAddSchoolDialog() {
@@ -2578,155 +1937,77 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     );
     final phoneController = TextEditingController(text: school?.phone ?? '');
     final emailController = TextEditingController(text: school?.email ?? '');
+    final v = T.v;
 
     showDialog(
       context: context,
       builder:
           (context) => AlertDialog(
-            backgroundColor: Theme.of(context).colorScheme.surface,
             title: Text(
-              school == null ? 'Add School' : 'Edit School',
-              style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+              school == null ? 'Add ${v.l(v.org)}' : 'Edit ${v.l(v.org)}',
             ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(
-                    controller: nameController,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'School Name *',
-                      labelStyle: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: nameController,
+                      autofocus: school == null,
+                      decoration: const InputDecoration(
+                        labelText: 'Name *',
+                        prefixIcon: Icon(Icons.apartment_rounded),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: codeController,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'School Code',
-                      labelStyle: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: codeController,
+                      decoration: const InputDecoration(
+                        labelText: 'Code',
+                        prefixIcon: Icon(Icons.tag_rounded),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: addressController,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'Address',
-                      labelStyle: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: addressController,
+                      decoration: const InputDecoration(
+                        labelText: 'Address',
+                        prefixIcon: Icon(Icons.location_on_outlined),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: phoneController,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'Phone',
-                      labelStyle: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: phoneController,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                        labelText: 'Phone',
+                        prefixIcon: Icon(Icons.phone_outlined),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: emailController,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'Email',
-                      labelStyle: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: BorderSide(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: emailController,
+                      keyboardType: TextInputType.emailAddress,
+                      decoration: const InputDecoration(
+                        labelText: 'Email',
+                        prefixIcon: Icon(Icons.mail_outline_rounded),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
-                child: const Text(
-                  'Cancel',
-                  style: TextStyle(color: Colors.white70),
-                ),
+                child: const Text('Cancel'),
               ),
               ElevatedButton(
                 onPressed: () async {
                   if (nameController.text.trim().isEmpty) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('School name is required')),
+                      const SnackBar(content: Text('Name required')),
                     );
                     return;
                   }
@@ -2759,17 +2040,13 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                       // Add new school
                       await FirebaseService.addSchool(newSchool);
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('School added successfully'),
-                        ),
+                        SnackBar(content: Text('${v.org} added')),
                       );
                     } else {
                       // Update existing school
                       await FirebaseService.updateSchool(newSchool);
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('School updated successfully'),
-                        ),
+                        SnackBar(content: Text('${v.org} updated')),
                       );
                     }
 
@@ -2781,11 +2058,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                     ).showSnackBar(SnackBar(content: Text('Error: $e')));
                   }
                 },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                ),
-                child: Text(school == null ? 'Add' : 'Update'),
+                child: Text(school == null ? 'Add' : 'Save'),
               ),
             ],
           ),
@@ -2799,11 +2072,11 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
           (context) => AlertDialog(
             backgroundColor: Theme.of(context).colorScheme.surface,
             title: Text(
-              'Delete School',
+              'Delete ${school.name}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Are you sure you want to delete "${school.name}"? This action cannot be undone.',
+              "This can't be undone.",
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -2823,9 +2096,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   try {
                     await FirebaseService.deleteSchool(school.id!);
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('School deleted successfully'),
-                      ),
+                      SnackBar(content: Text('${T.v.org} deleted')),
                     );
                     Navigator.pop(context);
                     _loadData();
@@ -2836,8 +2107,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),
@@ -2846,14 +2117,10 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     );
   }
 
-  void _showSchoolDetails(
-    School school,
-    int deviceCount,
-    int activeDeviceCount,
-  ) async {
-    final schoolDevices =
-        devices.where((d) => d.schoolId == school.id).toList();
-    final offlineDeviceCount = deviceCount - activeDeviceCount;
+  void _showSchoolDetails(School school) async {
+    final schoolDevices = _byUrgency(
+      devices.where((d) => d.schoolId == school.id),
+    );
     final schoolAdmins =
         users
             .where(
@@ -2861,24 +2128,14 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
             )
             .toList();
 
-    final initial = school.name.isNotEmpty ? school.name[0].toUpperCase() : '?';
-    final colors = [
-      Colors.teal,
-      Colors.blue,
-      Colors.green,
-      Colors.orange,
-      Colors.purple,
-    ];
-    final color = colors[school.id.hashCode % colors.length];
-
-    // Fetch sessions for this school
-    List<Session> schoolSessions = [];
-    if (school.id != null) {
+    // Shifts are already loaded (newest first); read them only if missing.
+    var schoolSessions =
+        sessions.where((s) => s.schoolId == school.id).toList();
+    if (schoolSessions.isEmpty && school.id != null) {
       try {
         schoolSessions = await FirebaseService.getSchoolSessions(school.id!);
-      } catch (e) {
-        print('Error fetching sessions: $e');
-        // Continue without sessions if fetch fails
+      } catch (_) {
+        // Continue without shifts if the read fails.
       }
     }
 
@@ -2890,16 +2147,13 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
           schoolDevices: schoolDevices,
           schoolAdmins: schoolAdmins,
           schoolSessions: schoolSessions,
-          deviceCount: deviceCount,
-          activeDeviceCount: activeDeviceCount,
-          offlineDeviceCount: offlineDeviceCount,
-          initial: initial,
-          color: color,
         );
       });
       return;
     }
 
+    final heartbeats = _heartbeats;
+    final statusReady = _statusReady;
     Navigator.push(
       context,
       PageRouteBuilder(
@@ -2909,15 +2163,18 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
               schoolDevices: schoolDevices,
               schoolAdmins: schoolAdmins,
               schoolSessions: schoolSessions,
-              deviceCount: deviceCount,
-              activeDeviceCount: activeDeviceCount,
-              offlineDeviceCount: offlineDeviceCount,
-              initial: initial,
-              color: color,
+              heartbeats: heartbeats,
+              statusReady: statusReady,
               onAddAdmin: () => _showAddAdminDialog(school.id!),
               onEditAdmin: (admin) => _showEditAdminDialog(admin),
               onResetPassword: (admin) => _showResetPasswordDialog(admin),
               onDeactivateAdmin: (admin) => _showDeactivateAdminDialog(admin),
+              // Close the (snapshot) panel first so the list refreshes
+              // with the saved values.
+              onEdit: () {
+                Navigator.pop(context);
+                _showEditSchoolDialog(school);
+              },
             ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           const begin = Offset(1.0, 0.0);
@@ -2936,7 +2193,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
         },
         transitionDuration: const Duration(milliseconds: 300),
         opaque: false,
-        barrierColor: Colors.black54,
+        barrierColor: Theme.of(context).colorScheme.scrim.withValues(alpha: 0.4),
       ),
     );
   }
@@ -2958,6 +2215,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     bool isActive = admin?.isActive ?? true;
     bool isSaving = false;
     final isEdit = admin != null;
+    final v = T.v;
 
     showDialog(
       context: context,
@@ -2987,7 +2245,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
               return AlertDialog(
                 backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
                 title: Text(
-                  isEdit ? 'Edit Administrator' : 'Add Administrator',
+                  isEdit ? 'Edit ${v.l(v.admin)}' : 'Add ${v.l(v.admin)}',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurface,
                   ),
@@ -3003,7 +2261,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                           style: TextStyle(
                             color: Theme.of(context).colorScheme.onSurface,
                           ),
-                          decoration: field('Full Name', required: true),
+                          decoration: field('Name', required: true),
                         ),
                         const SizedBox(height: 16),
                         TextField(
@@ -3023,10 +2281,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                             style: TextStyle(
                               color: Theme.of(context).colorScheme.onSurface,
                             ),
-                            decoration: field(
-                              'Temporary Password',
-                              required: true,
-                            ),
+                            decoration: field('Password', required: true),
                           ),
                         ],
                         const SizedBox(height: 16),
@@ -3047,16 +2302,16 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                           style: TextStyle(
                             color: Theme.of(context).colorScheme.onSurface,
                           ),
-                          items: const [
+                          items: [
                             DropdownMenuItem(
                               value: AuthRoles.admin,
-                              child: Text('School Admin'),
+                              child: Text(v.admin),
                             ),
                             DropdownMenuItem(
                               value: AuthRoles.teacher,
-                              child: Text('Teacher'),
+                              child: Text(v.lead),
                             ),
-                            DropdownMenuItem(
+                            const DropdownMenuItem(
                               value: AuthRoles.staff,
                               child: Text('Staff'),
                             ),
@@ -3109,9 +2364,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                               if (name.isEmpty || email.isEmpty) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text(
-                                      'Name and email are required',
-                                    ),
+                                    content: Text('Name and email required'),
                                   ),
                                 );
                                 return;
@@ -3119,9 +2372,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                               if (!isEdit && password.length < 6) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text(
-                                      'Password must be at least 6 characters',
-                                    ),
+                                    content: Text('Password: min. 6 characters'),
                                   ),
                                 );
                                 return;
@@ -3158,8 +2409,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                                   SnackBar(
                                     content: Text(
                                       isEdit
-                                          ? 'Administrator updated'
-                                          : 'Administrator created',
+                                          ? '${v.admin} updated'
+                                          : '${v.admin} added',
                                     ),
                                   ),
                                 );
@@ -3171,10 +2422,6 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Theme.of(context).colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: Text(
                       isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Create'),
                     ),
@@ -3194,7 +2441,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Reset Password',
+              'Reset password',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: SizedBox(
@@ -3203,7 +2450,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                 controller: passwordController,
                 obscureText: true,
                 decoration: InputDecoration(
-                  labelText: 'New Temporary Password *',
+                  labelText: 'New password *',
                   labelStyle: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
@@ -3237,7 +2484,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   if (password.length < 6) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
-                        content: Text('Password must be at least 6 characters'),
+                        content: Text('Password: min. 6 characters'),
                       ),
                     );
                     return;
@@ -3260,10 +2507,6 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                     ).showSnackBar(SnackBar(content: Text('Error: $e')));
                   }
                 },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                ),
                 child: const Text('Reset'),
               ),
             ],
@@ -3280,17 +2523,9 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
               willDeactivate
-                  ? 'Deactivate Administrator'
-                  : 'Reactivate Administrator',
-              style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-            ),
-            content: Text(
-              willDeactivate
-                  ? 'Are you sure you want to deactivate ${admin.name ?? admin.email}?'
+                  ? 'Deactivate ${admin.name ?? admin.email}?'
                   : 'Reactivate ${admin.name ?? admin.email}?',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
+              style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             actions: [
               TextButton(
@@ -3315,8 +2550,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                       SnackBar(
                         content: Text(
                           willDeactivate
-                              ? 'Administrator deactivated'
-                              : 'Administrator reactivated',
+                              ? '${T.v.admin} deactivated'
+                              : '${T.v.admin} reactivated',
                         ),
                       ),
                     );
@@ -3327,13 +2562,14 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                     ).showSnackBar(SnackBar(content: Text('Error: $e')));
                   }
                 },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor:
-                      willDeactivate
-                          ? Colors.red
-                          : Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                ),
+                style:
+                    willDeactivate
+                        ? ElevatedButton.styleFrom(
+                          backgroundColor: Theme.of(context).colorScheme.error,
+                          foregroundColor:
+                              Theme.of(context).colorScheme.onError,
+                        )
+                        : null,
                 child: Text(willDeactivate ? 'Deactivate' : 'Reactivate'),
               ),
             ],
@@ -3344,216 +2580,268 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
   // --- Devices view ---
 
   String _deviceSearchQuery = '';
+  final _deviceSearch = TextEditingController();
   String _deviceStatusFilter = 'all';
   String _deviceSchoolFilter = 'all';
 
+  /// Device whose people are being loaded for the Enroll dialog (spinner).
+  String? _enrollLoadingKey;
+
+  /// True from the Enroll tap until the dialog closes (blocks double taps).
+  bool _enrollBusy = false;
+
+  /// Devices → Enroll → tap a person = 2 clicks. The owner dashboard only
+  /// keeps users in memory, so the device organisation's supervisors and
+  /// workers are loaded on tap, then the shared enroll dialog opens.
+  Future<void> _enrollOnDevice(Device device) async {
+    if (_enrollBusy) return;
+    final v = T.v;
+    final schoolId = device.schoolId ?? '';
+    if (schoolId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('No ${v.l(v.org)} assigned'),
+          action: SnackBarAction(
+            label: 'Edit device',
+            onPressed: () => _showDeviceFormDialog(device: device),
+          ),
+        ),
+      );
+      return;
+    }
+    School? school;
+    for (final s in schools) {
+      if (s.id == schoolId) {
+        school = s;
+        break;
+      }
+    }
+
+    _enrollBusy = true;
+    setState(() => _enrollLoadingKey = device.id ?? device.deviceId);
+    try {
+      final (teachers, workers) =
+          await (
+            FirebaseService.getTeachers(schoolId: schoolId),
+            FirebaseService.getWorkers(schoolId: schoolId),
+          ).wait;
+      final orgUsers = users.where((u) => u.schoolId == schoolId).toList();
+      if (!mounted) return;
+      setState(() => _enrollLoadingKey = null);
+      final result = await DeviceEnrollmentsScreen.showEnrollDialog(
+        context,
+        device: device,
+        school: school,
+        teachers: teachers,
+        workers: workers,
+        users: orgUsers,
+      );
+      if (!mounted || result == null) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('${result.name} enrolled · slot ${result.slotId}'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load ${v.l(v.people)}: $e')),
+      );
+    } finally {
+      _enrollBusy = false;
+      if (mounted && _enrollLoadingKey != null) {
+        setState(() => _enrollLoadingKey = null);
+      }
+    }
+  }
+
   Widget _buildDevicesView() {
     final padding =
-        context.isMobile ? const EdgeInsets.all(16) : const EdgeInsets.all(24);
+        context.isMobile
+            ? const EdgeInsets.fromLTRB(16, 14, 16, 16)
+            : const EdgeInsets.fromLTRB(22, 18, 22, 20);
+    final compact = zIsCompact(context);
+    final v = T.v;
 
-    final filtered =
-        devices.where((d) {
-          if (_deviceStatusFilter != 'all' &&
-              (d.status ?? 'offline') != _deviceStatusFilter) {
+    final filtered = _byUrgency(
+      devices.where((d) {
+        if (_deviceStatusFilter != 'all' &&
+            _shownStatus(d) != _deviceStatusFilter) {
+          return false;
+        }
+        if (_deviceSchoolFilter != 'all' && d.schoolId != _deviceSchoolFilter) {
+          return false;
+        }
+        if (_deviceSearchQuery.isNotEmpty) {
+          final q = _deviceSearchQuery.toLowerCase();
+          final name = (d.deviceName ?? '').toLowerCase();
+          final id = d.deviceId.toLowerCase();
+          final loc = (d.location ?? '').toLowerCase();
+          if (!name.contains(q) && !id.contains(q) && !loc.contains(q)) {
             return false;
           }
-          if (_deviceSchoolFilter != 'all' &&
-              d.schoolId != _deviceSchoolFilter) {
-            return false;
-          }
-          if (_deviceSearchQuery.isNotEmpty) {
-            final q = _deviceSearchQuery.toLowerCase();
-            final name = (d.deviceName ?? '').toLowerCase();
-            final id = d.deviceId.toLowerCase();
-            final loc = (d.location ?? '').toLowerCase();
-            if (!name.contains(q) && !id.contains(q) && !loc.contains(q)) {
-              return false;
-            }
-          }
-          return true;
-        }).toList();
+        }
+        return true;
+      }),
+    );
+
+    // Counts from the heartbeat only (none until the first read is done).
+    int? countStatus(String status) =>
+        _statusReady
+            ? devices.where((d) => _statusOf(d) == status).length
+            : null;
+
+    const statusKeys = ['all', 'active', 'offline', 'maintenance'];
+    final statusIndex = statusKeys.indexOf(_deviceStatusFilter);
+
+    final statusChips = ZFilterChips(
+      labels: const ['All', 'Online', 'Offline', 'Maintenance'],
+      counts: [
+        devices.length,
+        countStatus('active'),
+        countStatus('offline'),
+        countStatus('maintenance'),
+      ],
+      selected: statusIndex < 0 ? 0 : statusIndex,
+      onSelected: (i) => setState(() => _deviceStatusFilter = statusKeys[i]),
+    );
+    final schoolDropdown = _buildDeviceDropdown(
+      value: _deviceSchoolFilter,
+      expand: compact,
+      items: [
+        DropdownMenuItem(value: 'all', child: Text('All ${v.l(v.orgs)}')),
+        ...schools.map(
+          (s) => DropdownMenuItem(
+            value: s.id,
+            child: Text(s.name, overflow: TextOverflow.ellipsis),
+          ),
+        ),
+      ],
+      onChanged:
+          (value) => setState(() => _deviceSchoolFilter = value ?? 'all'),
+    );
+    final search = TextField(
+      controller: _deviceSearch,
+      decoration: InputDecoration(
+        hintText: 'Search name, ID or place',
+        prefixIcon: const Icon(Icons.search_rounded),
+        suffixIcon:
+            _deviceSearchQuery.isNotEmpty
+                ? IconButton(
+                  icon: const Icon(Icons.close_rounded),
+                  tooltip: 'Clear search',
+                  onPressed: () {
+                    _deviceSearch.clear();
+                    setState(() => _deviceSearchQuery = '');
+                  },
+                )
+                : null,
+      ),
+      onChanged: (value) => setState(() => _deviceSearchQuery = value),
+    );
 
     return SingleChildScrollView(
       padding: padding,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1240),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              ZPageHeader(
+                title: 'Scanners',
+                actions: [
+                  ElevatedButton.icon(
+                    onPressed: () => _showDeviceFormDialog(),
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('Add scanner'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              // Phones: search on its own full-width line, then chips, then
+              // the organisation filter. Wide screens: all three on one line.
+              LayoutBuilder(
+                builder: (context, c) {
+                  final w = c.maxWidth;
+                  if (compact || w < 600) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        search,
+                        const SizedBox(height: 10),
+                        statusChips,
+                        const SizedBox(height: 10),
+                        schoolDropdown,
+                      ],
+                    );
+                  }
+                  if (w >= 1000) {
+                    return Row(
+                      children: [
+                        Flexible(child: statusChips),
+                        const SizedBox(width: 12),
+                        SizedBox(width: 300, child: search),
+                        const SizedBox(width: 12),
+                        SizedBox(width: 220, child: schoolDropdown),
+                      ],
+                    );
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(child: search),
+                          const SizedBox(width: 12),
+                          SizedBox(width: 240, child: schoolDropdown),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Align(alignment: Alignment.centerLeft, child: statusChips),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 12),
+              if (filtered.isEmpty)
+                ZEmpty(
+                  icon: Icons.fingerprint,
+                  title: devices.isEmpty ? 'No scanners yet' : 'No matches',
+                  action:
+                      devices.isEmpty
+                          ? ElevatedButton.icon(
+                            onPressed: () => _showDeviceFormDialog(),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text('Add scanner'),
+                          )
+                          : OutlinedButton(
+                            onPressed: () {
+                              _deviceSearch.clear();
+                              setState(() {
+                                _deviceSearchQuery = '';
+                                _deviceStatusFilter = 'all';
+                                _deviceSchoolFilter = 'all';
+                              });
+                            },
+                            child: const Text('Show all'),
+                          ),
+                )
+              else
+                ZListCard(
                   children: [
-                    Text(
-                      'Devices',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurface,
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
+                    for (final d in filtered)
+                      KeyedSubtree(
+                        key: ValueKey(d.id ?? d.deviceId),
+                        child: _buildDeviceListRow(d),
                       ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Manage fingerprint scanners and other hardware',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        fontSize: 13,
-                      ),
-                    ),
                   ],
                 ),
-              ),
-              ElevatedButton.icon(
-                onPressed: () => _showDeviceFormDialog(),
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text('Add Device'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 12,
-                  ),
-                ),
-              ),
+              const SizedBox(height: 16),
             ],
           ),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  decoration: const InputDecoration(
-                    hintText: 'Search by name, ID, or location...',
-                    prefixIcon: Icon(Icons.search),
-                  ),
-                  onChanged: (v) => setState(() => _deviceSearchQuery = v),
-                ),
-              ),
-              const SizedBox(width: 12),
-              _buildDeviceDropdown(
-                value: _deviceStatusFilter,
-                items: const [
-                  DropdownMenuItem(value: 'all', child: Text('All statuses')),
-                  DropdownMenuItem(value: 'active', child: Text('Active')),
-                  DropdownMenuItem(value: 'offline', child: Text('Offline')),
-                  DropdownMenuItem(
-                    value: 'maintenance',
-                    child: Text('Maintenance'),
-                  ),
-                ],
-                onChanged:
-                    (v) => setState(() => _deviceStatusFilter = v ?? 'all'),
-              ),
-              const SizedBox(width: 12),
-              _buildDeviceDropdown(
-                value: _deviceSchoolFilter,
-                items: [
-                  const DropdownMenuItem(
-                    value: 'all',
-                    child: Text('All schools'),
-                  ),
-                  ...schools.map(
-                    (s) => DropdownMenuItem(value: s.id, child: Text(s.name)),
-                  ),
-                ],
-                onChanged:
-                    (v) => setState(() => _deviceSchoolFilter = v ?? 'all'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: _buildDeviceStatCard(
-                  Colors.green,
-                  Icons.check_circle,
-                  '${devices.where((d) => d.status == 'active').length}',
-                  'Active',
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildDeviceStatCard(
-                  Colors.red,
-                  Icons.error_outline,
-                  '${devices.where((d) => d.status == 'offline').length}',
-                  'Offline',
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildDeviceStatCard(
-                  Colors.orange,
-                  Icons.build_circle,
-                  '${devices.where((d) => d.status == 'maintenance').length}',
-                  'Maintenance',
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildDeviceStatCard(
-                  Theme.of(context).colorScheme.primary,
-                  Icons.devices_other,
-                  '${devices.length}',
-                  'Total',
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          if (filtered.isEmpty)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 60),
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainer,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-              ),
-              child: Column(
-                children: [
-                  Icon(
-                    Icons.devices_other,
-                    size: 48,
-                    color: Theme.of(context).colorScheme.outline,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    'No devices match your filters',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 15,
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else
-            Container(
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-              ),
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder:
-                    (_, __) => Divider(
-                      height: 1,
-                      color: Theme.of(context).colorScheme.outlineVariant,
-                    ),
-                itemBuilder: (_, i) => _buildDeviceListRow(filtered[i]),
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
@@ -3562,202 +2850,133 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     required String value,
     required List<DropdownMenuItem<String>> items,
     required ValueChanged<String?> onChanged,
+    bool expand = false,
   }) {
+    final scheme = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      width: expand ? double.infinity : null,
+      padding: const EdgeInsets.only(left: 16, right: 10),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainer,
-        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(4),
+        color: scheme.surface,
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(14),
       ),
-      child: DropdownButton<String>(
-        value: value,
-        items: items,
-        onChanged: onChanged,
-        underline: const SizedBox.shrink(),
-        dropdownColor: Theme.of(context).colorScheme.surface,
-        style: TextStyle(
-          color: Theme.of(context).colorScheme.onSurface,
-          fontSize: 14,
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: value,
+          items: items,
+          onChanged: onChanged,
+          isExpanded: true,
+          icon: Icon(
+            Icons.keyboard_arrow_down_rounded,
+            color: scheme.onSurfaceVariant,
+          ),
+          borderRadius: BorderRadius.circular(14),
+          dropdownColor: scheme.surface,
+          style: TextStyle(
+            color: scheme.onSurface,
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildDeviceStatCard(
-    Color color,
-    IconData icon,
-    String value,
-    String label,
-  ) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.12),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, color: color, size: 20),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  value,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    height: 1.1,
-                  ),
+  /// One scanner row: name · `organisation · place · ID` · seen + status
+  /// tag · Enroll (2 clicks to enroll a person) · one overflow menu.
+  Widget _buildDeviceListRow(Device device) {
+    final scheme = Theme.of(context).colorScheme;
+    final compact = zIsCompact(context);
+    final enrollLoading = _enrollLoadingKey == (device.id ?? device.deviceId);
+
+    // IP / signal stay one hover away (troubleshooting an offline scanner).
+    final hb = _heartbeats[device.deviceId];
+    final ip = hb?.ip ?? device.ip;
+    final rssi = hb?.rssi ?? device.rssi;
+    final detail = [
+      if (ip != null && ip.isNotEmpty) 'IP $ip',
+      if (rssi != null) '$rssi dBm',
+    ].join(' · ');
+
+    final enroll = OutlinedButton.icon(
+      // Double taps are ignored by the _enrollBusy guard.
+      onPressed: enrollLoading ? () {} : () => _enrollOnDevice(device),
+      icon:
+          enrollLoading
+              ? SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: scheme.onSurface,
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  label,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
+              )
+              : const Icon(Icons.person_add_alt_1, size: 16),
+      label: Text(enrollLoading ? 'Loading…' : 'Enroll'),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
       ),
     );
-  }
 
-  Widget _buildDeviceListRow(Device device) {
-    final schoolName =
-        schools
-            .firstWhere(
-              (s) => s.id == device.schoolId,
-              orElse: () => const School(name: 'Unassigned'),
-            )
-            .name;
+    final menu = PopupMenuButton<String>(
+      tooltip: 'More',
+      icon: Icon(Icons.more_horiz_rounded, color: scheme.onSurfaceVariant),
+      style: IconButton.styleFrom(
+        fixedSize: const Size(36, 36),
+        minimumSize: const Size(36, 36),
+      ),
+      onSelected: (value) {
+        if (value == 'edit') _showDeviceFormDialog(device: device);
+        if (value == 'delete') _showDeleteDeviceDialog(device);
+      },
+      itemBuilder:
+          (context) => [
+            const PopupMenuItem(
+              value: 'edit',
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: Icon(Icons.edit_outlined),
+                title: Text('Edit'),
+              ),
+            ),
+            PopupMenuItem(
+              value: 'delete',
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                title: Text(
+                  'Delete',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            ),
+          ],
+    );
 
-    Color statusColor;
-    switch (device.status) {
-      case 'active':
-        statusColor = Colors.green;
-        break;
-      case 'maintenance':
-        statusColor = Colors.orange;
-        break;
-      default:
-        statusColor = Colors.red;
-    }
-
-    final hasName = (device.deviceName ?? '').trim().isNotEmpty;
-    final subtitleParts = <String>[
-      device.deviceId,
-      schoolName,
-      if (device.location != null && device.location!.trim().isNotEmpty)
-        device.location!,
-    ];
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
+    return ZListRow(
+      title: _deviceTitle(device),
+      subtitleWidget: _scannerMeta(device, withLocation: true, withPin: true),
+      // Phones: Enroll goes under the meta line so the name keeps its room.
+      below: compact ? [enroll] : const [],
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: statusColor.withOpacity(0.12),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(Icons.fingerprint, color: statusColor, size: 20),
+          _ScannerStatus(
+            status: _shownStatus(device),
+            seen: _seenOf(device),
+            detail: detail.isEmpty ? null : detail,
           ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  hasName ? device.deviceName! : device.deviceId,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitleParts.join(' · '),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: statusColor.withOpacity(0.12),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: statusColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  (device.status ?? 'offline').toUpperCase(),
-                  style: TextStyle(
-                    color: statusColor,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 10.5,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          IconButton(
-            icon: Icon(
-              Icons.edit_outlined,
-              size: 18,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-            onPressed: () => _showDeviceFormDialog(device: device),
-            tooltip: 'Edit',
-            splashRadius: 20,
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _showDeleteDeviceDialog(device),
-            tooltip: 'Delete',
-            splashRadius: 20,
-          ),
+          if (!compact) ...[const SizedBox(width: 12), enroll],
+          const SizedBox(width: 2),
+          menu,
         ],
       ),
     );
@@ -3776,6 +2995,11 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     String deviceType = device?.deviceType ?? 'fingerprint_scanner';
     String status = device?.status ?? 'offline';
     String? schoolId = device?.schoolId;
+    // Check-in point on the map (attendees' travel time is measured to it).
+    LatLng? pin =
+        device != null && device.hasPin
+            ? LatLng(device.latitude!, device.longitude!)
+            : null;
     bool isSaving = false;
     final isEdit = device != null;
 
@@ -3807,7 +3031,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
               return AlertDialog(
                 backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
                 title: Text(
-                  isEdit ? 'Edit Device' : 'Add Device',
+                  isEdit ? 'Edit device' : 'Add device',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurface,
                   ),
@@ -3832,7 +3056,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                           style: TextStyle(
                             color: Theme.of(context).colorScheme.onSurface,
                           ),
-                          decoration: field('Device Name'),
+                          decoration: field('Name'),
                         ),
                         const SizedBox(height: 16),
                         DropdownButtonFormField<String>(
@@ -3865,7 +3089,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                         const SizedBox(height: 16),
                         DropdownButtonFormField<String?>(
                           value: schoolId,
-                          decoration: field('Assigned School'),
+                          decoration: field(T.v.org),
                           dropdownColor:
                               Theme.of(dialogCtx).colorScheme.surface,
                           style: TextStyle(
@@ -3892,6 +3116,27 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                             color: Theme.of(context).colorScheme.onSurface,
                           ),
                           decoration: field('Location'),
+                        ),
+                        const SizedBox(height: 16),
+                        _CheckInPointRow(
+                          pin: pin,
+                          onPick:
+                              isSaving
+                                  ? null
+                                  : () async {
+                                    final picked = await showLocationPicker(
+                                      dialogCtx,
+                                      initial: pin,
+                                    );
+                                    if (picked == null || !dialogCtx.mounted) {
+                                      return;
+                                    }
+                                    setStateDialog(() => pin = picked);
+                                  },
+                          onClear:
+                              isSaving
+                                  ? null
+                                  : () => setStateDialog(() => pin = null),
                         ),
                         const SizedBox(height: 16),
                         DropdownButtonFormField<String>(
@@ -3942,7 +3187,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                               if (deviceIdController.text.trim().isEmpty) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('Device ID is required'),
+                                    content: Text('Device ID required'),
                                   ),
                                 );
                                 return;
@@ -3965,6 +3210,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                                           ? null
                                           : locationController.text.trim(),
                                   status: status,
+                                  latitude: pin?.latitude,
+                                  longitude: pin?.longitude,
                                 );
                                 if (isEdit) {
                                   await FirebaseService.updateDevice(updated);
@@ -3990,10 +3237,6 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                                 );
                               }
                             },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Theme.of(context).colorScheme.primary,
-                      foregroundColor: Colors.white,
-                    ),
                     child: Text(
                       isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add'),
                     ),
@@ -4012,11 +3255,11 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
           (dialogCtx) => AlertDialog(
             backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
             title: Text(
-              'Delete Device',
+              'Delete ${device.deviceName ?? device.deviceId}?',
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
             ),
             content: Text(
-              'Delete device "${device.deviceName ?? device.deviceId}"? This action cannot be undone.',
+              "This can't be undone.",
               style: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -4048,8 +3291,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                   }
                 },
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
                 ),
                 child: const Text('Delete'),
               ),
@@ -4064,22 +3307,12 @@ class _MobileSchoolDetail {
   final List<Device> schoolDevices;
   final List<app_user.AppUser> schoolAdmins;
   final List<Session> schoolSessions;
-  final int deviceCount;
-  final int activeDeviceCount;
-  final int offlineDeviceCount;
-  final String initial;
-  final Color color;
 
   const _MobileSchoolDetail({
     required this.school,
     required this.schoolDevices,
     required this.schoolAdmins,
     required this.schoolSessions,
-    required this.deviceCount,
-    required this.activeDeviceCount,
-    required this.offlineDeviceCount,
-    required this.initial,
-    required this.color,
   });
 }
 
@@ -4088,11 +3321,12 @@ class _SchoolDetailsPanel extends StatelessWidget {
   final List<Device> schoolDevices;
   final List<app_user.AppUser> schoolAdmins;
   final List<Session> schoolSessions;
-  final int deviceCount;
-  final int activeDeviceCount;
-  final int offlineDeviceCount;
-  final String initial;
-  final Color color;
+
+  /// Scanner heartbeats: status comes from these, never `device.status`.
+  final Map<String, DeviceHeartbeat> heartbeats;
+
+  /// False until the first heartbeat read finished ("Checking").
+  final bool statusReady;
   final VoidCallback onAddAdmin;
   final Function(app_user.AppUser) onEditAdmin;
   final Function(app_user.AppUser) onResetPassword;
@@ -4100,22 +3334,23 @@ class _SchoolDetailsPanel extends StatelessWidget {
   final bool embedded;
   final VoidCallback? onClose;
 
+  /// Optional "Edit" in the header (row tap → Edit = 2 clicks).
+  final VoidCallback? onEdit;
+
   const _SchoolDetailsPanel({
     required this.school,
     required this.schoolDevices,
     required this.schoolAdmins,
     required this.schoolSessions,
-    required this.deviceCount,
-    required this.activeDeviceCount,
-    required this.offlineDeviceCount,
-    required this.initial,
-    required this.color,
+    required this.heartbeats,
+    required this.statusReady,
     required this.onAddAdmin,
     required this.onEditAdmin,
     required this.onResetPassword,
     required this.onDeactivateAdmin,
     this.embedded = false,
     this.onClose,
+    this.onEdit,
   });
 
   void _close(BuildContext context) {
@@ -4141,13 +3376,15 @@ class _SchoolDetailsPanel extends StatelessWidget {
       width: panelWidth,
       height: embedded ? null : MediaQuery.of(context).size.height,
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
+        color: Theme.of(context).scaffoldBackgroundColor,
         boxShadow:
             embedded
                 ? null
                 : [
                   BoxShadow(
-                    color: Colors.black.withOpacity(0.2),
+                    color: Theme.of(
+                      context,
+                    ).colorScheme.shadow.withValues(alpha: 0.2),
                     blurRadius: 20,
                     offset: const Offset(-5, 0),
                   ),
@@ -4178,73 +3415,101 @@ class _SchoolDetailsPanel extends StatelessWidget {
   }
 
   Widget _buildPanelBody(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final hasTagline = school.tagline?.trim().isNotEmpty ?? false;
+    final hasDescription = school.description?.trim().isNotEmpty ?? false;
+    final hasCode = school.code?.trim().isNotEmpty ?? false;
+    final v = T.v;
+    final compact = zIsCompact(context);
+    final gap = compact ? 10.0 : 12.0;
+
     return Column(
       children: [
+        // Header
         Container(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
           decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                color: Theme.of(context).colorScheme.outlineVariant,
-              ),
-            ),
+            color: s.surface,
+            border: Border(bottom: BorderSide(color: s.outlineVariant)),
           ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 50,
-                height: 50,
-                decoration: BoxDecoration(
-                  color: color.withOpacity(0.2),
-                  shape: BoxShape.circle,
-                ),
-                child: Center(
-                  child: Text(
-                    initial,
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 16),
+              ZAvatar(school.name, size: 44),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
                       school.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurface,
+                        color: s.onSurface,
                         fontSize: 20,
-                        fontWeight: FontWeight.bold,
+                        height: 1.15,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.2,
                       ),
                     ),
-                    if (school.tagline != null) ...[
-                      const SizedBox(height: 4),
+                    if (hasTagline) ...[
+                      const SizedBox(height: 2),
                       Text(
                         school.tagline!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color:
-                              Theme.of(
-                                context,
-                              ).colorScheme.onSurfaceVariant,
                           fontSize: 14,
-                          fontStyle: FontStyle.italic,
+                          color: s.onSurfaceVariant,
                         ),
+                      ),
+                    ],
+                    if (!school.isActive || hasCode) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (!school.isActive) const ZTag('Inactive'),
+                          if (hasCode)
+                            Text(
+                              school.code!.trim(),
+                              style: AppTheme.mono(
+                                fontSize: 12.5,
+                                color: s.onSurfaceVariant,
+                              ),
+                            ),
+                        ],
                       ),
                     ],
                   ],
                 ),
               ),
+              if (onEdit != null) ...[
+                const SizedBox(width: 8),
+                compact
+                    ? ZRowAction(
+                      icon: Icons.edit_outlined,
+                      tooltip: 'Edit ${v.l(v.org)}',
+                      onPressed: onEdit,
+                    )
+                    : OutlinedButton.icon(
+                      onPressed: onEdit,
+                      icon: const Icon(Icons.edit_outlined, size: 16),
+                      label: const Text('Edit'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 34),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                    ),
+              ],
               if (!embedded)
-                IconButton(
-                  icon: Icon(
-                    Icons.close,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
+                ZRowAction(
+                  icon: Icons.close_rounded,
+                  tooltip: 'Close',
                   onPressed: () => _close(context),
                 ),
             ],
@@ -4252,366 +3517,156 @@ class _SchoolDetailsPanel extends StatelessWidget {
         ),
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(compact ? 14 : 16),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                        // Description Section - Always show
-                        _buildSectionTitle(context, 'Description'),
-                        const SizedBox(height: 8),
-                        Text(
-                          school.description ?? 'No description provided',
-                          style: TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                            fontSize: 14,
-                          ),
-                        ),
-                        const SizedBox(height: 24),
-
-                        // Contact Information Section - Always show all fields
-                        _buildSectionTitle(context, 'Contact Information'),
-                        const SizedBox(height: 12),
-                        _buildInfoRow(
-                          context,
-                          Icons.location_on,
-                          'Address',
-                          school.address ?? 'No address provided',
-                        ),
-                        _buildInfoRow(
-                          context,
-                          Icons.business,
-                          'City',
-                          school.city ?? 'No city provided',
-                        ),
-                        _buildInfoRow(
-                          context,
-                          Icons.flag,
-                          'Country',
-                          school.country ?? 'No country provided',
-                        ),
-                        _buildInfoRow(
-                          context,
-                          Icons.phone,
-                          'Phone',
-                          school.phone ?? 'No phone provided',
-                        ),
-                        _buildInfoRow(
-                          context,
-                          Icons.email,
-                          'Email',
-                          school.email ?? 'No email provided',
-                        ),
-                        _buildInfoRow(
-                          context,
-                          Icons.language,
-                          'Website',
-                          school.website ?? 'No website provided',
-                        ),
-                        const SizedBox(height: 24),
-
-                        // Attendance Sessions Section - link to admin screen
-                        _buildSectionTitle(context, 'Attendance Sessions'),
-                        const SizedBox(height: 12),
-                        _buildInfoRow(
-                          context,
-                          Icons.event_note,
-                          'Sessions',
-                          'Manage from the Sessions tab',
-                        ),
-                        const SizedBox(height: 24),
-
-                        // Assigned Devices Section - Always show
-                        _buildSectionTitle(context, 'Assigned Devices'),
-                        const SizedBox(height: 12),
-                        // Summary bar - Always show
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color:
-                                Theme.of(context).colorScheme.surfaceContainer,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            children: [
-                              _buildDeviceStat(
-                                context,
-                                Icons.laptop,
-                                '$deviceCount',
-                                'Total',
-                                Colors.blue,
-                              ),
-                              const SizedBox(width: 16),
-                              _buildDeviceStat(
-                                context,
-                                Icons.check_circle,
-                                '$activeDeviceCount',
-                                'Active',
-                                Colors.green,
-                              ),
-                              const SizedBox(width: 16),
-                              _buildDeviceStat(
-                                context,
-                                Icons.cloud_off,
-                                '$offlineDeviceCount',
-                                'Offline',
-                                Colors.red,
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        // Device list - Always show, even if empty
-                        if (schoolDevices.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Center(
-                              child: Text(
-                                'No devices assigned',
-                                style: TextStyle(
-                                  color: Theme.of(context).colorScheme.outline,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          ...schoolDevices.map(
-                            (device) => Container(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color:
-                                    Theme.of(
-                                      context,
-                                    ).colorScheme.surfaceContainer,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Row(
-                                children: [
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: BoxDecoration(
-                                      color:
-                                          device.status == 'active'
-                                              ? Colors.green
-                                              : Colors.red,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Text(
-                                      device.deviceName ?? device.deviceId,
-                                      style: TextStyle(
-                                        color:
-                                            Theme.of(
-                                              context,
-                                            ).colorScheme.onSurface,
-                                        fontSize: 14,
-                                      ),
-                                    ),
-                                  ),
-                                  Text(
-                                    device.status == 'active'
-                                        ? 'â€¢ Active'
-                                        : 'â€¢ Offline',
-                                    style: TextStyle(
-                                      color:
-                                          device.status == 'active'
-                                              ? Colors.green
-                                              : Colors.red,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        const SizedBox(height: 24),
-
-                        // School Sessions Section - Always show
-                        _buildSectionTitle(context, 'School Sessions'),
-                        const SizedBox(height: 12),
-                        if (schoolSessions.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Center(
-                              child: Text(
-                                'No sessions found',
-                                style: TextStyle(
-                                  color: Theme.of(context).colorScheme.outline,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          ...schoolSessions
-                              .take(10)
-                              .map(
-                                (session) => Container(
-                                  margin: const EdgeInsets.only(bottom: 8),
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        Theme.of(
-                                          context,
-                                        ).colorScheme.surfaceContainer,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color:
-                                          session.isActive
-                                              ? Colors.green
-                                              : Theme.of(
-                                                context,
-                                              ).colorScheme.outlineVariant,
-                                      width: session.isActive ? 2 : 1,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        session.isActive
-                                            ? Icons.play_circle_filled
-                                            : Icons.calendar_today,
-                                        color:
-                                            session.isActive
-                                                ? Colors.green
-                                                : Theme.of(
-                                                  context,
-                                                ).colorScheme.onSurfaceVariant,
-                                        size: 20,
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              _formatDate(session.date),
-                                              style: TextStyle(
-                                                color:
-                                                    Theme.of(
-                                                      context,
-                                                    ).colorScheme.onSurface,
-                                                fontSize: 14,
-                                                fontWeight: FontWeight.w500,
-                                              ),
-                                            ),
-                                            if (session.className != null) ...[
-                                              const SizedBox(height: 4),
-                                              Text(
-                                                session.className!,
-                                                style: TextStyle(
-                                                  color:
-                                                      Theme.of(context)
-                                                          .colorScheme
-                                                          .onSurfaceVariant,
-                                                  fontSize: 12,
-                                                ),
-                                              ),
-                                            ],
-                                            if (session.startTime != null &&
-                                                session.endTime != null) ...[
-                                              const SizedBox(height: 2),
-                                              Text(
-                                                '${session.startTime} - ${session.endTime}',
-                                                style: TextStyle(
-                                                  color:
-                                                      Theme.of(context)
-                                                          .colorScheme
-                                                          .onSurfaceVariant,
-                                                  fontSize: 11,
-                                                ),
-                                              ),
-                                            ],
-                                          ],
-                                        ),
-                                      ),
-                                      if (session.isActive)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 4,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: Colors.green,
-                                            borderRadius: BorderRadius.circular(
-                                              12,
-                                            ),
-                                          ),
-                                          child: const Text(
-                                            'Active',
-                                            style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                        if (schoolSessions.length > 10)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 8),
-                            child: Text(
-                              '... and ${schoolSessions.length - 10} more sessions',
-                              style: TextStyle(
-                                color:
-                                    Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
-                                fontSize: 12,
-                                fontStyle: FontStyle.italic,
-                              ),
-                            ),
-                          ),
-                        const SizedBox(height: 24),
-
-                        // School Administrators Section - Always show
-                        _buildSectionTitle(context, 'School Administrators'),
-                        const SizedBox(height: 12),
-                        if (schoolAdmins.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Center(
-                              child: Text(
-                                'No administrators assigned',
-                                style: TextStyle(
-                                  color: Theme.of(context).colorScheme.outline,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          ...schoolAdmins.map(
-                            (admin) => _buildAdminCard(context, admin),
-                          ),
-                        const SizedBox(height: 12),
-                        ElevatedButton.icon(
-                          onPressed: onAddAdmin,
-                          icon: const Icon(Icons.add, size: 18),
-                          label: const Text('Add Another Admin'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor:
-                                Theme.of(context).colorScheme.primary,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 12,
-                            ),
-                          ),
-                        ),
-                      ],
+                // Admins first, with "Add" in the section title: row tap →
+                // Add = 2 clicks, no scrolling.
+                _buildSection(
+                  context,
+                  v.admins,
+                  count: schoolAdmins.length,
+                  trailing: ElevatedButton.icon(
+                    onPressed: onAddAdmin,
+                    icon: const Icon(Icons.add_rounded, size: 16),
+                    label: const Text('Add'),
+                    style: ElevatedButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      textStyle: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (schoolAdmins.isEmpty)
+                        _buildEmptyLine(context, 'No ${v.l(v.admins)} yet')
+                      else
+                        for (final admin in schoolAdmins)
+                          _buildAdminCard(context, admin),
+                    ],
+                  ),
                 ),
+                SizedBox(height: gap),
+
+                // Assigned scanners (status from the heartbeat)
+                _buildSection(
+                  context,
+                  'Scanners',
+                  count: schoolDevices.length,
+                  child:
+                      schoolDevices.isEmpty
+                          ? _buildEmptyLine(context, 'No scanners')
+                          : Column(
+                            children: [
+                              for (final device in schoolDevices)
+                                _buildDeviceRow(context, device),
+                            ],
+                          ),
+                ),
+                SizedBox(height: gap),
+
+                // Shifts (sessions)
+                _buildSection(
+                  context,
+                  v.shifts,
+                  count: schoolSessions.length,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (schoolSessions.isEmpty)
+                        _buildEmptyLine(context, 'No ${v.l(v.shifts)} yet')
+                      else
+                        for (final session in schoolSessions.take(10))
+                          _buildSessionRow(context, session),
+                      if (schoolSessions.length > 10)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            '+${schoolSessions.length - 10} more',
+                            style: TextStyle(
+                              color: zMeta(context),
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                SizedBox(height: gap),
+
+                // Contact information
+                _buildSection(
+                  context,
+                  'Contact',
+                  child: Column(
+                    children: [
+                      _buildInfoRow(
+                        context,
+                        Icons.location_on_outlined,
+                        'Address',
+                        school.address,
+                      ),
+                      _buildInfoRow(
+                        context,
+                        Icons.location_city_outlined,
+                        'City',
+                        school.city,
+                      ),
+                      _buildInfoRow(
+                        context,
+                        Icons.flag_outlined,
+                        'Country',
+                        school.country,
+                      ),
+                      _buildInfoRow(
+                        context,
+                        Icons.phone_outlined,
+                        'Phone',
+                        school.phone,
+                        mono: true,
+                      ),
+                      _buildInfoRow(
+                        context,
+                        Icons.mail_outline_rounded,
+                        'Email',
+                        school.email,
+                      ),
+                      _buildInfoRow(
+                        context,
+                        Icons.language_rounded,
+                        'Website',
+                        school.website,
+                        last: true,
+                      ),
+                    ],
+                  ),
+                ),
+                // Description (only when there is one).
+                if (hasDescription) ...[
+                  SizedBox(height: gap),
+                  _buildSection(
+                    context,
+                    'About',
+                    child: Text(
+                      school.description!,
+                      style: TextStyle(
+                        color: s.onSurfaceVariant,
+                        fontSize: 13.5,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -4648,14 +3703,65 @@ class _SchoolDetailsPanel extends StatelessWidget {
     }
   }
 
-  Widget _buildSectionTitle(BuildContext context, String title) {
-    return Text(
-      title,
-      style: TextStyle(
-        color: Theme.of(context).colorScheme.onSurface,
-        fontSize: 16,
-        fontWeight: FontWeight.bold,
+  /// A titled [ZCard] section of the details panel.
+  Widget _buildSection(
+    BuildContext context,
+    String title, {
+    int? count,
+    Widget? trailing,
+    required Widget child,
+  }) {
+    return ZCard(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildSectionTitle(context, title, count: count, trailing: trailing),
+          const SizedBox(height: 10),
+          child,
+        ],
       ),
+    );
+  }
+
+  Widget _buildSectionTitle(
+    BuildContext context,
+    String title, {
+    int? count,
+    Widget? trailing,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurface,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.3,
+                  ),
+                ),
+              ),
+              if (count != null) ...[const SizedBox(width: 8), ZCount(count)],
+            ],
+          ),
+        ),
+        if (trailing != null) ...[const SizedBox(width: 8), trailing],
+      ],
+    );
+  }
+
+  Widget _buildEmptyLine(BuildContext context, String text) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Text(text, style: TextStyle(color: zMeta(context), fontSize: 14)),
     );
   }
 
@@ -4663,32 +3769,34 @@ class _SchoolDetailsPanel extends StatelessWidget {
     BuildContext context,
     IconData icon,
     String label,
-    String value,
-  ) {
+    String? value, {
+    bool mono = false,
+    bool last = false,
+  }) {
+    final s = Theme.of(context).colorScheme;
+    final has = value != null && value.trim().isNotEmpty;
+    final text = has ? value : '—';
+    final color = has ? s.onSurface : zMeta(context);
+    // The icon names the field (label in its tooltip), so no label text.
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: EdgeInsets.only(bottom: last ? 0 : 9),
       child: Row(
         children: [
-          Icon(
-            icon,
-            size: 18,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: 8),
-          Text(
-            '$label: ',
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-              fontSize: 14,
-            ),
-          ),
+          Tooltip(message: label, child: ZIconBox(icon, size: 30)),
+          const SizedBox(width: 10),
           Expanded(
             child: Text(
-              value,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurface,
-                fontSize: 14,
-              ),
+              text,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style:
+                  mono && has
+                      ? AppTheme.mono(fontSize: 13.5, color: color)
+                      : TextStyle(
+                        color: color,
+                        fontSize: 13.5,
+                        fontWeight: has ? FontWeight.w600 : FontWeight.w400,
+                      ),
             ),
           ),
         ],
@@ -4696,212 +3804,398 @@ class _SchoolDetailsPanel extends StatelessWidget {
     );
   }
 
-  Widget _buildDeviceStat(
-    BuildContext context,
-    IconData icon,
-    String value,
-    String label,
-    Color color,
-  ) {
-    return Row(
-      children: [
-        Icon(icon, color: color, size: 18),
-        const SizedBox(width: 6),
-        Text(
-          '$value ',
-          style: TextStyle(
-            color: color,
-            fontSize: 14,
-            fontWeight: FontWeight.bold,
+  Widget _buildDeviceRow(BuildContext context, Device device) {
+    final s = Theme.of(context).colorScheme;
+    // The one status rule: heartbeat freshness (never device.status alone).
+    final status =
+        statusReady
+            ? DeviceHeartbeatService.effectiveStatus(device, heartbeats)
+            : null;
+    final hasName = (device.deviceName ?? '').trim().isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  hasName ? device.deviceName! : device.deviceId,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: s.onSurface,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (hasName)
+                  Text(
+                    device.deviceId,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.mono(fontSize: 12, color: zMeta(context)),
+                  ),
+              ],
+            ),
           ),
-        ),
-        Text(
-          label,
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-            fontSize: 12,
+          const SizedBox(width: 8),
+          _ScannerStatus(
+            status: status,
+            seen: DeviceHeartbeatService.lastSeen(device, heartbeats),
           ),
-        ),
-      ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSessionRow(BuildContext context, Session session) {
+    final s = Theme.of(context).colorScheme;
+    final details = <String>[
+      if ((session.name ?? '').trim().isNotEmpty) session.name!.trim(),
+      if (session.className != null) session.className!,
+      if (session.startTime != null && session.endTime != null)
+        '${session.startTime}–${session.endTime}',
+    ];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          ZDateBox(session.date),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _formatDate(session.date),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: s.onSurface,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (details.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    details.join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: s.onSurfaceVariant, fontSize: 12.5),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (!session.isActive) ...[
+            const SizedBox(width: 8),
+            const ZTag('Inactive'),
+          ],
+        ],
+      ),
     );
   }
 
   Widget _buildAdminCard(BuildContext context, app_user.AppUser admin) {
-    final initial =
-        (admin.name?.isNotEmpty ?? false) ? admin.name![0].toUpperCase() : '?';
-    final adminColor = Colors.purple;
+    final s = Theme.of(context).colorScheme;
+    final name = admin.name ?? 'Unknown';
+    final hasPhone = admin.phone?.trim().isNotEmpty ?? false;
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: adminColor.withOpacity(0.2),
-                  shape: BoxShape.circle,
-                ),
-                child: Center(
-                  child: Text(
-                    initial,
-                    style: TextStyle(
-                      color: adminColor,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            admin.name ?? 'Unknown',
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.onSurface,
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color:
-                                admin.isActive
-                                    ? Colors.green.withOpacity(0.2)
-                                    : Colors.red.withOpacity(0.2),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            admin.isActive ? 'Active' : 'Inactive',
-                            style: TextStyle(
-                              color: admin.isActive ? Colors.green : Colors.red,
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.email,
-                          size: 14,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 4),
-                        Expanded(
-                          child: Text(
-                            admin.email,
-                            style: TextStyle(
-                              color:
-                                  Theme.of(
-                                    context,
-                                  ).colorScheme.onSurfaceVariant,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (admin.phone != null) ...[
-                      const SizedBox(height: 4),
+    // One compact row: tap it to edit (1 click from the panel); reset
+    // password and (de)activate sit in one overflow menu (2 clicks).
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: s.surfaceContainer,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => onEditAdmin(admin),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+            child: Row(
+              children: [
+                ZAvatar(name, size: 34),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
                       Row(
                         children: [
-                          Icon(
-                            Icons.phone,
-                            size: 14,
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            admin.phone!,
-                            style: TextStyle(
-                              color:
-                                  Theme.of(
-                                    context,
-                                  ).colorScheme.onSurfaceVariant,
-                              fontSize: 13,
+                          Flexible(
+                            child: Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: s.onSurface,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ),
+                          if (!admin.isActive) ...[
+                            const SizedBox(width: 6),
+                            const ZTag('Inactive'),
+                          ],
                         ],
                       ),
+                      const SizedBox(height: 1),
+                      Text(
+                        hasPhone ? '${admin.email} · ${admin.phone}' : admin.email,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: s.onSurfaceVariant,
+                          fontSize: 12.5,
+                        ),
+                      ),
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
+                PopupMenuButton<String>(
+                  tooltip: 'More',
+                  icon: Icon(
+                    Icons.more_horiz_rounded,
+                    color: s.onSurfaceVariant,
+                  ),
+                  onSelected: (value) {
+                    if (value == 'reset') onResetPassword(admin);
+                    if (value == 'active') onDeactivateAdmin(admin);
+                  },
+                  itemBuilder:
+                      (context) => [
+                        const PopupMenuItem(
+                          value: 'reset',
+                          child: ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            leading: Icon(Icons.lock_reset_rounded),
+                            title: Text('Reset password'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'active',
+                          child: ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            leading: Icon(
+                              admin.isActive
+                                  ? Icons.block_rounded
+                                  : Icons.restart_alt_rounded,
+                              color:
+                                  admin.isActive
+                                      ? Theme.of(context).colorScheme.error
+                                      : null,
+                            ),
+                            title: Text(
+                              admin.isActive ? 'Deactivate' : 'Reactivate',
+                              style:
+                                  admin.isActive
+                                      ? TextStyle(
+                                        color:
+                                            Theme.of(
+                                              context,
+                                            ).colorScheme.error,
+                                      )
+                                      : null,
+                            ),
+                          ),
+                        ),
+                      ],
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => onEditAdmin(admin),
-                  icon: const Icon(Icons.edit, size: 16),
-                  label: const Text('Edit'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor:
-                        Theme.of(context).colorScheme.onSurfaceVariant,
-                    side: BorderSide(
-                      color: Theme.of(context).colorScheme.outlineVariant,
-                    ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Device form: the scanner's check-in point ("Pinned · lat, lng" or
+/// "Not pinned") with one button that opens the map picker.
+class _CheckInPointRow extends StatelessWidget {
+  final LatLng? pin;
+  final VoidCallback? onPick;
+
+  /// Removes the pin (shown only while pinned).
+  final VoidCallback? onClear;
+  const _CheckInPointRow({
+    required this.pin,
+    required this.onPick,
+    this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final p = pin;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        border: Border.all(color: s.outlineVariant),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            p == null ? Icons.location_off_outlined : Icons.place_outlined,
+            size: 20,
+            color: s.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Check-in point',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: s.onSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => onResetPassword(admin),
-                  icon: const Icon(Icons.lock_reset, size: 16),
-                  label: const Text('Reset Password'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor:
-                        Theme.of(context).colorScheme.onSurfaceVariant,
-                    side: BorderSide(
-                      color: Theme.of(context).colorScheme.outlineVariant,
-                    ),
+                const SizedBox(height: 2),
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(text: p == null ? 'Not pinned' : 'Pinned'),
+                      if (p != null) ...[
+                        const TextSpan(text: ' · '),
+                        TextSpan(
+                          text:
+                              '${p.latitude.toStringAsFixed(4)}, '
+                              '${p.longitude.toStringAsFixed(4)}',
+                          style: AppTheme.mono(
+                            fontSize: 12,
+                            color: s.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: s.onSurfaceVariant, fontSize: 12.5),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (p != null && onClear != null)
+            IconButton(
+              onPressed: onClear,
+              tooltip: 'Remove pin',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.close, size: 18, color: s.onSurfaceVariant),
+            ),
+          OutlinedButton(
+            onPressed: onPick,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              textStyle: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => onDeactivateAdmin(admin),
-                  icon: const Icon(Icons.block, size: 16),
-                  label: const Text('Deactivate'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.red,
-                    side: const BorderSide(color: Colors.red),
-                  ),
-                ),
-              ),
-            ],
+            ),
+            child: Text(p == null ? 'Set pin' : 'Change'),
           ),
         ],
       ),
     );
+  }
+}
+
+/// One "Organisations now" row: the organisation and today's best shift.
+class _OrgNow {
+  final School school;
+  final Session? shift;
+
+  /// 0 running now · 1 later today · 2 ended · 3 no shift today.
+  final int phase;
+  const _OrgNow(this.school, this.shift, this.phase);
+}
+
+const _months = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/// "just now" · "9 min ago" · "9 h ago" · "3 d ago" · "21 Apr".
+String _ago(DateTime t) {
+  final d = DateTime.now().difference(t);
+  if (d.isNegative || d.inMinutes < 1) return 'just now';
+  if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+  if (d.inHours < 24) return '${d.inHours} h ago';
+  if (d.inDays < 30) return '${d.inDays} d ago';
+  return '${t.day} ${_months[t.month - 1]}';
+}
+
+/// "Seen 9 h ago" / "Never seen" (from [DeviceHeartbeatService.lastSeen]).
+String _seenLabel(DateTime? t) => t == null ? 'Never seen' : 'Seen ${_ago(t)}';
+
+/// Single-hue scanner tag; `null` status = first heartbeat read running.
+(String, ZTone) _scannerTag(String? status) => switch (status) {
+  'active' => ('Online', ZTone.good),
+  'maintenance' => ('Maintenance', ZTone.warn),
+  'offline' => ('Offline', ZTone.bad),
+  _ => ('Checking', ZTone.neutral),
+};
+
+/// Trailing status of a scanner row: "Seen 9 h ago" over the status tag
+/// (online scanners show the tag only).
+class _ScannerStatus extends StatelessWidget {
+  final String? status;
+  final DateTime? seen;
+
+  /// Optional hover text (IP, signal).
+  final String? detail;
+
+  const _ScannerStatus({required this.status, this.seen, this.detail});
+
+  @override
+  Widget build(BuildContext context) {
+    final meta = zMeta(context);
+    final (label, tone) = _scannerTag(status);
+    final showSeen = status != null && status != 'active';
+    final block = Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (showSeen) ...[
+          Text.rich(
+            seen == null
+                ? const TextSpan(text: 'Never seen')
+                : TextSpan(
+                  children: [
+                    const TextSpan(text: 'Seen '),
+                    TextSpan(
+                      text: _ago(seen!),
+                      style: AppTheme.mono(fontSize: 12, color: meta),
+                    ),
+                  ],
+                ),
+            maxLines: 1,
+            style: TextStyle(color: meta, fontSize: 12),
+          ),
+          const SizedBox(height: 3),
+        ],
+        ZTag(label, tone: tone),
+      ],
+    );
+    return detail == null ? block : Tooltip(message: detail!, child: block);
   }
 }

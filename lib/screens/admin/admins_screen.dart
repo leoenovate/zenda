@@ -1,11 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../models/role.dart';
 import '../../models/school.dart';
 import '../../models/user.dart' as app_user;
+import '../../services/device_enrollment_lookup_service.dart';
 import '../../services/firebase_service.dart';
 import '../../services/role_constants.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
+import '../../widgets/admin/enrolled_badge.dart';
+import '../../widgets/admin/enrollment_participant.dart';
+import '../../widgets/admin/person_device_enroll_dialog.dart';
 import '../../widgets/admin/role_dropdown.dart';
 
 /// Admin-list screen showing every user with `role == 'admin'` for the
@@ -33,6 +41,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
   List<Role> _roles = [];
   String _searchQuery = '';
   String _schoolFilter = 'all';
+  DeviceEnrollmentLookup _enrollments = const DeviceEnrollmentLookup.empty();
 
   @override
   void initState() {
@@ -41,7 +50,6 @@ class _AdminsScreenState extends State<AdminsScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getUsers(),
@@ -54,13 +62,24 @@ class _AdminsScreenState extends State<AdminsScreen> {
         _roles = results[1] as List<Role>;
         _isLoading = false;
       });
+      // Enrolled / Enroll marks fill in once the device table is read.
+      unawaited(_loadEnrollments());
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading admins: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
+  }
+
+  Future<void> _loadEnrollments() async {
+    try {
+      final devices = await FirebaseService.getDevices();
+      final lookup = await DeviceEnrollmentLookup.fetch(devices);
+      if (!mounted) return;
+      setState(() => _enrollments = lookup);
+    } catch (_) {}
   }
 
   String? _roleLabel(app_user.AppUser u) {
@@ -88,152 +107,175 @@ class _AdminsScreenState extends State<AdminsScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
+    final scoped = _schoolFilter == 'all'
+        ? _admins
+        : _admins.where((a) => a.schoolId == _schoolFilter).toList();
+    final enrollable = filtered.where((a) => a.isActive).toList();
+    final enrolled = enrollable
+        .where((a) => _enrollments.findEnrollments([a.id]).isNotEmpty)
+        .length;
+    final v = T.v;
     return AdminListScaffold(
-      title: 'Administrators',
-      subtitle: 'School administrators with full management access',
-      searchHint: 'Search by name, email, or phone...',
+      title: adminCountTitle(scoped.length, v.admin, v.admins),
+      searchHint: 'Search name or email',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'Add Administrator',
       onAddPressed: () => _showFormDialog(),
+      countLine: enrollable.isEmpty
+          ? null
+          : AdminCountLine([
+              (enrolled, 'enrolled'),
+              (enrolled == enrollable.length
+                  ? null
+                  : enrollable.length - enrolled, 'to enroll'),
+            ]),
       listContent: filtered.isEmpty
-          ? const AdminEmptyState(
-              icon: Icons.admin_panel_settings_outlined,
-              message: 'No administrators found',
-            )
-          : AdminListCard(
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) => Divider(
-                  height: 1,
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
-            ),
-    );
-  }
-
-  Widget _buildRow(app_user.AppUser admin) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final schoolName = widget.schools
-        .firstWhere(
-          (s) => s.id == admin.schoolId,
-          orElse: () => const School(name: 'Unassigned'),
-        )
-        .name;
-    final initial = (admin.name ?? admin.email).isNotEmpty
-        ? (admin.name ?? admin.email)[0].toUpperCase()
-        : '?';
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(
-            backgroundColor: colorScheme.primary.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              initial,
-              style: TextStyle(
-                color: colorScheme.primary,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          ? (_admins.isEmpty
+              ? ZEmpty(
+                  icon: Icons.admin_panel_settings_outlined,
+                  title: 'No ${v.l(v.admins)} yet',
+                  action: OutlinedButton.icon(
+                    onPressed: () => _showFormDialog(),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text('Add ${v.l(v.admin)}'),
+                  ),
+                )
+              : ZEmpty(
+                  icon: Icons.search_off_rounded,
+                  title: 'No matches',
+                  action: OutlinedButton(
+                    onPressed: () => setState(() {
+                      _searchQuery = '';
+                      _schoolFilter = 'all';
+                    }),
+                    child: const Text('Clear filters'),
+                  ),
+                ))
+          : ZListCard(
               children: [
-                Text(
-                  admin.name?.isNotEmpty == true ? admin.name! : admin.email,
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
+                for (final a in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(a.id),
+                    child: _buildRow(a),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    admin.email,
-                    schoolName,
-                    if ((_roleLabel(admin) ?? '').isNotEmpty)
-                      _roleLabel(admin)!,
-                    if (admin.phone != null && admin.phone!.isNotEmpty)
-                      admin.phone!,
-                    if (!admin.isActive) 'Inactive',
-                  ].join(' · '),
-                  style: TextStyle(
-                    color: colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
               ],
             ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: (admin.isActive ? Colors.green : Colors.grey)
-                  .withOpacity(0.15),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              admin.isActive ? 'ACTIVE' : 'INACTIVE',
-              style: TextStyle(
-                color: admin.isActive ? Colors.green : Colors.grey,
-                fontWeight: FontWeight.bold,
-                fontSize: 11,
-              ),
-            ),
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.edit,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            tooltip: 'Edit',
-            onPressed: () => _showFormDialog(admin: admin),
-          ),
-          IconButton(
-            icon: Icon(
-              Icons.lock_reset,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            tooltip: 'Reset password',
-            onPressed: () => _showResetPasswordDialog(admin),
-          ),
-          IconButton(
-            icon: Icon(
-              admin.isActive ? Icons.block : Icons.check_circle,
-              size: 18,
-              color: admin.isActive
-                  ? Colors.red
-                  : Theme.of(context).colorScheme.primary,
-            ),
-            tooltip: admin.isActive ? 'Deactivate' : 'Reactivate',
-            onPressed: () => _toggleActive(admin),
-          ),
-        ],
-      ),
     );
   }
 
-  void _showFormDialog({app_user.AppUser? admin}) {
+  /// avatar · name / `role · email` · Enrolled or Enroll · ⋮
+  Widget _buildRow(app_user.AppUser admin) {
+    final schoolName = widget.schools
+        .where((s) => s.id == admin.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
+    final displayName =
+        admin.name?.isNotEmpty == true ? admin.name! : admin.email;
+    final hits = _enrollments.findEnrollments([admin.id]);
+    final enrolled = hits.isNotEmpty;
+
+    return AdminPersonRow(
+      onTap: () => _showFormDialog(admin: admin),
+      name: displayName,
+      meta: [
+        _roleLabel(admin),
+        if (displayName != admin.email) admin.email,
+        if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
+      ],
+      trailing: admin.isActive
+          ? EnrollTrailing(
+              enrolled: enrolled,
+              enrollments: hits,
+              onEnroll: () => _enroll(admin),
+            )
+          : const ZTag('Inactive', tone: ZTone.warn),
+      menu: [
+        if (enrolled && admin.isActive)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(admin),
+          ),
+        AdminRowMenuItem(
+          label: 'Reset password',
+          icon: Icons.lock_reset_rounded,
+          onSelected: () => _showResetPasswordDialog(admin),
+        ),
+        AdminRowMenuItem(
+          label: admin.isActive ? 'Deactivate' : 'Reactivate',
+          icon: admin.isActive
+              ? Icons.block_rounded
+              : Icons.check_circle_outline_rounded,
+          danger: admin.isActive,
+          onSelected: () => _toggleActive(admin),
+        ),
+      ],
+    );
+  }
+
+  /// Person-first fingerprint enrollment: Enroll → tap a device (2 taps).
+  Future<void> _enroll(app_user.AppUser admin) async {
+    final name = admin.name?.isNotEmpty == true ? admin.name! : admin.email;
+    if (!admin.isActive) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$name is inactive')),
+      );
+      return;
+    }
+    final result = await enrollPersonOnDevice(
+      context,
+      participant: EnrollmentParticipant.fromAdminUser(admin),
+      schoolId: admin.schoolId ?? '',
+    );
+    if (result == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$name enrolled')),
+    );
+    unawaited(_loadEnrollments());
+  }
+
+  Future<void> _showFormDialog({app_user.AppUser? admin}) async {
+    final saved = await showAdminFormDialog(
+      context,
+      admin: admin,
+      schools: widget.schools,
+      roles: _roles,
+    );
+    if (!saved || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  void _showResetPasswordDialog(app_user.AppUser admin) {
+    showResetAdminPasswordDialog(context, admin);
+  }
+
+  Future<void> _toggleActive(app_user.AppUser admin) async {
+    final changed = await confirmToggleAdminActive(context, admin);
+    if (!changed || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+}
+
+/// Add / edit form for an admin `users/` record (shown as [Vocab.admin]).
+/// Shared by the admins screen and the People page. Resolves to true once
+/// the record was saved.
+Future<bool> showAdminFormDialog(
+  BuildContext context, {
+  app_user.AppUser? admin,
+  required List<School> schools,
+  required List<Role> roles,
+}) async {
+    final v = T.v;
     final nameController = TextEditingController(text: admin?.name ?? '');
     final emailController = TextEditingController(text: admin?.email ?? '');
     final phoneController = TextEditingController(text: admin?.phone ?? '');
@@ -244,25 +286,25 @@ class _AdminsScreenState extends State<AdminsScreen> {
     bool isSaving = false;
     final isEdit = admin != null;
 
-    if (schoolId == null && widget.schools.isNotEmpty) {
-      schoolId = widget.schools.first.id;
+    if (schoolId == null && schools.isNotEmpty) {
+      schoolId = schools.first.id;
     }
     // Clear the selection only if the role no longer exists in the
     // loaded list. Don't gate on appliesTo or strict schoolId equality
     // — legacy data may have mismatched schoolId fields.
     if (selectedRoleId != null &&
-        !_roles.any((r) => r.id == selectedRoleId)) {
+        !roles.any((r) => r.id == selectedRoleId)) {
       selectedRoleId = null;
     }
 
-    showDialog(
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (dialogCtx) => StatefulBuilder(
         builder: (dialogCtx, setStateDialog) => AlertDialog(
           backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
           title: Text(
-            isEdit ? 'Edit Administrator' : 'Add Administrator',
+            isEdit ? 'Edit ${v.l(v.admin)}' : 'Add ${v.l(v.admin)}',
             style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
           ),
           content: SizedBox(
@@ -276,7 +318,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                     style:
                         TextStyle(color: Theme.of(context).colorScheme.onSurface),
                     decoration:
-                        adminInputDecoration('Full Name', required: true),
+                        adminInputDecoration('Name', required: true),
                   ),
                   const SizedBox(height: 16),
                   TextField(
@@ -296,7 +338,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                         color: Theme.of(context).colorScheme.onSurface,
                       ),
                       decoration: adminInputDecoration(
-                        'Temporary Password',
+                        'Password',
                         required: true,
                       ),
                     ),
@@ -309,17 +351,17 @@ class _AdminsScreenState extends State<AdminsScreen> {
                         TextStyle(color: Theme.of(context).colorScheme.onSurface),
                     decoration: adminInputDecoration('Phone'),
                   ),
-                  if (widget.schools.length > 1) ...[
+                  if (schools.length > 1) ...[
                     const SizedBox(height: 16),
                     DropdownButtonFormField<String?>(
                       value: schoolId,
                       decoration:
-                          adminInputDecoration('School', required: true),
+                          adminInputDecoration(v.org, required: true),
                       dropdownColor: Theme.of(dialogCtx).colorScheme.surface,
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurface,
                       ),
-                      items: widget.schools
+                      items: schools
                           .map((s) => DropdownMenuItem<String?>(
                                 value: s.id,
                                 child: Text(s.name),
@@ -328,7 +370,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                       onChanged: (v) => setStateDialog(() {
                         schoolId = v;
                         if (selectedRoleId != null &&
-                            !_roles.any((r) => r.id == selectedRoleId)) {
+                            !roles.any((r) => r.id == selectedRoleId)) {
                           selectedRoleId = null;
                         }
                       }),
@@ -336,7 +378,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                   ],
                   const SizedBox(height: 16),
                   RoleDropdown(
-                    roles: _roles,
+                    roles: roles,
                     kind: AuthRoles.kindAdmin,
                     schoolId: schoolId,
                     selectedRoleId: selectedRoleId,
@@ -347,7 +389,6 @@ class _AdminsScreenState extends State<AdminsScreen> {
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       value: isActive,
-                      activeColor: Theme.of(context).colorScheme.primary,
                       title: Text(
                         'Active',
                         style: TextStyle(
@@ -383,7 +424,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                       if (name.isEmpty || email.isEmpty) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text('Name and email are required'),
+                            content: Text('Name and email required'),
                           ),
                         );
                         return;
@@ -391,9 +432,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
                       if (!isEdit && password.length < 6) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text(
-                              'Password must be at least 6 characters',
-                            ),
+                            content: Text('Min. 6 characters'),
                           ),
                         );
                         return;
@@ -426,48 +465,51 @@ class _AdminsScreenState extends State<AdminsScreen> {
                             roleId: selectedRoleId,
                           );
                         }
-                        if (!mounted) return;
-                        Navigator.pop(dialogCtx);
+                        if (!dialogCtx.mounted) return;
+                        Navigator.pop(dialogCtx, true);
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
                               isEdit
-                                  ? 'Administrator updated'
-                                  : 'Administrator created',
+                                  ? '${v.admin} updated'
+                                  : '${v.admin} created',
                             ),
                           ),
                         );
-                        await _load();
-                        widget.onDataChanged?.call();
                       } catch (e) {
-                        setStateDialog(() => isSaving = false);
+                        if (dialogCtx.mounted) {
+                          setStateDialog(() => isSaving = false);
+                        }
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text('Error: $e')),
                         );
                       }
                     },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.primary,
-                foregroundColor: Colors.white,
-              ),
               child: Text(
-                isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Create'),
+                isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Create'),
               ),
             ),
           ],
         ),
       ),
     );
-  }
+    return saved == true;
+}
 
-  void _showResetPasswordDialog(app_user.AppUser admin) {
+/// Sets a new temporary password for an admin / staff account.
+Future<void> showResetAdminPasswordDialog(
+  BuildContext context,
+  app_user.AppUser admin,
+) {
     final passwordController = TextEditingController();
-    showDialog(
+    return showDialog<void>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
         title: Text(
-          'Reset Password',
+          'Reset password',
           style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
         ),
         content: SizedBox(
@@ -476,7 +518,7 @@ class _AdminsScreenState extends State<AdminsScreen> {
             controller: passwordController,
             obscureText: true,
             decoration: adminInputDecoration(
-              'New Temporary Password',
+              'New password',
               required: true,
             ),
           ),
@@ -492,55 +534,59 @@ class _AdminsScreenState extends State<AdminsScreen> {
               if (password.length < 6) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
-                    content: Text('Password must be at least 6 characters'),
+                    content: Text('Min. 6 characters'),
                   ),
                 );
                 return;
               }
               try {
                 await FirebaseService.resetAdminPassword(admin.id!, password);
-                if (!mounted) return;
+                if (!dialogCtx.mounted) return;
                 Navigator.pop(dialogCtx);
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Password reset for ${admin.email}')),
+                  const SnackBar(content: Text('Password reset')),
                 );
               } catch (e) {
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Error: $e')),
                 );
               }
             },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.primary,
-              foregroundColor: Colors.white,
-            ),
             child: const Text('Reset'),
           ),
         ],
       ),
     );
-  }
+}
 
-  void _toggleActive(app_user.AppUser admin) {
+/// Confirm + deactivate / reactivate an admin or staff account. Resolves to
+/// true once the change was saved.
+Future<bool> confirmToggleAdminActive(
+  BuildContext context,
+  app_user.AppUser admin,
+) async {
+    final v = T.v;
     final willDeactivate = admin.isActive;
-    showDialog(
+    final changed = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
         title: Text(
           willDeactivate
-              ? 'Deactivate Administrator'
-              : 'Reactivate Administrator',
+              ? 'Deactivate ${admin.name ?? admin.email}?'
+              : 'Reactivate ${admin.name ?? admin.email}?',
           style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
         ),
-        content: Text(
-          willDeactivate
-              ? 'Are you sure you want to deactivate ${admin.name ?? admin.email}?'
-              : 'Reactivate ${admin.name ?? admin.email}?',
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-        ),
+        content: willDeactivate
+            ? Text(
+                "They can't sign in.",
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              )
+            : null,
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogCtx),
@@ -553,35 +599,35 @@ class _AdminsScreenState extends State<AdminsScreen> {
                   admin.id!,
                   !willDeactivate,
                 );
-                if (!mounted) return;
-                Navigator.pop(dialogCtx);
+                if (!dialogCtx.mounted) return;
+                Navigator.pop(dialogCtx, true);
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
                     content: Text(
                       willDeactivate
-                          ? 'Administrator deactivated'
-                          : 'Administrator reactivated',
+                          ? '${v.admin} deactivated'
+                          : '${v.admin} reactivated',
                     ),
                   ),
                 );
-                await _load();
-                widget.onDataChanged?.call();
               } catch (e) {
+                if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Error: $e')),
                 );
               }
             },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: willDeactivate
-                  ? Colors.red
-                  : Theme.of(context).colorScheme.primary,
-              foregroundColor: Colors.white,
-            ),
+            style: willDeactivate
+                ? ElevatedButton.styleFrom(
+                    backgroundColor: Theme.of(context).colorScheme.error,
+                    foregroundColor: Theme.of(context).colorScheme.onError,
+                  )
+                : null,
             child: Text(willDeactivate ? 'Deactivate' : 'Reactivate'),
           ),
         ],
       ),
     );
-  }
+    return changed == true;
 }

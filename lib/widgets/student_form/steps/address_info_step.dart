@@ -1,14 +1,14 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 
 class AddressInfoStep extends StatefulWidget {
   final Map<String, dynamic> formData;
   final Function(String, dynamic) onChanged;
 
   const AddressInfoStep({
-    Key? key,
+    super.key,
     required this.formData,
     required this.onChanged,
-  }) : super(key: key);
+  });
 
   @override
   State<AddressInfoStep> createState() => _AddressInfoStepState();
@@ -63,34 +63,54 @@ class _AddressInfoStepState extends State<AddressInfoStep> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        TextField(
-          decoration: const InputDecoration(labelText: 'Country'),
-          controller: _countryController,
-          onChanged: (value) => widget.onChanged('country', value),
-        ),
-        TextField(
-          decoration: const InputDecoration(labelText: 'Province'),
-          controller: _provinceController,
-          onChanged: (value) => widget.onChanged('province', value),
-        ),
-        TextField(
-          decoration: const InputDecoration(labelText: 'District'),
-          controller: _districtController,
-          onChanged: (value) => widget.onChanged('district', value),
-        ),
-        TextField(
-          decoration: const InputDecoration(labelText: 'Sector'),
-          controller: _sectorController,
-          onChanged: (value) => widget.onChanged('sector', value),
-        ),
-        TextField(
-          decoration: const InputDecoration(labelText: 'Cell'),
-          controller: _cellController,
-          onChanged: (value) => widget.onChanged('cell', value),
-        ),
-      ],
+    TextField field(
+      String label,
+      IconData icon,
+      TextEditingController controller,
+      String key,
+    ) {
+      return TextField(
+        decoration: InputDecoration(labelText: label, prefixIcon: Icon(icon)),
+        controller: controller,
+        textCapitalization: TextCapitalization.words,
+        onChanged: (value) => widget.onChanged(key, value),
+      );
+    }
+
+    final country = field('Country', Icons.public_rounded, _countryController, 'country');
+    final province = field('Province', Icons.map_outlined, _provinceController, 'province');
+    final district = field('District', Icons.location_city_outlined, _districtController, 'district');
+    final sector = field('Sector', Icons.place_outlined, _sectorController, 'sector');
+    final cell = field('Cell', Icons.home_outlined, _cellController, 'cell');
+
+    return LayoutBuilder(
+      builder: (context, c) {
+        Widget pair(Widget a, Widget b) {
+          // Short place names: two per line down to small phones.
+          if (c.maxWidth < 300) {
+            return Column(children: [a, const SizedBox(height: 10), b]);
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: a),
+              const SizedBox(width: 10),
+              Expanded(child: b),
+            ],
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            pair(country, province),
+            const SizedBox(height: 12),
+            pair(district, sector),
+            const SizedBox(height: 12),
+            cell,
+          ],
+        );
+      },
     );
   }
-} 
+}

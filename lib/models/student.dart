@@ -20,6 +20,9 @@ class Student {
   final String? fingerprintData;
   final String? fingerprintTimestamp;
 
+  /// Has an app PIN (ID + PIN sign-in); read from `pinHash`.
+  final bool hasPin;
+
   const Student({
     this.id,
     required this.name,
@@ -39,5 +42,6 @@ class Student {
     required this.attendanceHistory,
     this.fingerprintData,
     this.fingerprintTimestamp,
+    this.hasPin = false,
   });
 }

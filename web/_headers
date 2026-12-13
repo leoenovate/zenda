@@ -1,0 +1,12 @@
+# Cloudflare Workers static assets headers (copied to build/web by Flutter).
+# Every file revalidates (ETag → 304 when unchanged), so a new deploy is
+# picked up on the very next load and nothing old is ever pinned.
+/*
+  Cache-Control: no-cache
+  X-Content-Type-Options: nosniff
+
+# Release manifest polled by the app for over-the-air updates.
+/zenda-version.json
+  ! Cache-Control
+  Cache-Control: no-store, max-age=0
+  Access-Control-Allow-Origin: *

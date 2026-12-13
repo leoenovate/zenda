@@ -1,3 +1,5 @@
+import '../theme/terms.dart';
+
 /// Centralized constants and helpers for the auth-role string values stored
 /// on `users/{uid}.role` and the "kind" tags used by audience pickers / time
 /// off entries / role definitions.
@@ -81,15 +83,15 @@ class AuthRoles {
   static String kindLabel(String? kind) {
     switch ((kind ?? '').toLowerCase()) {
       case kindTeacher:
-        return 'Teacher';
+        return T.v.lead;
       case kindAdmin:
-        return 'Administrator';
+        return T.v.admin;
       case kindStaff:
         return 'Staff';
       case kindWorker:
-        return 'Worker';
+        return T.v.worker;
       default:
-        return 'Worker';
+        return T.v.worker;
     }
   }
 
@@ -97,15 +99,15 @@ class AuthRoles {
   static String kindLabelPlural(String? kind) {
     switch ((kind ?? '').toLowerCase()) {
       case kindTeacher:
-        return 'Teachers';
+        return T.v.leads;
       case kindAdmin:
-        return 'Administrators';
+        return T.v.admins;
       case kindStaff:
         return 'Staff accounts';
       case kindWorker:
-        return 'Workers';
+        return T.v.workers;
       default:
-        return 'Workers';
+        return T.v.workers;
     }
   }
 

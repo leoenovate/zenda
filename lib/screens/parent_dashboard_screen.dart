@@ -1,11 +1,18 @@
 import 'package:flutter/material.dart';
+import '../widgets/z_loading.dart';
 import 'package:intl/intl.dart';
 import '../models/student.dart';
 import '../models/attendance.dart';
 import '../models/message.dart';
+import '../services/app_update/update_service.dart';
 import '../services/firebase_service.dart';
 import '../services/auth_service.dart';
+import '../services/app_ready.dart';
 import '../services/auth_storage_service.dart';
+import '../theme/app_colors.dart';
+import '../theme/app_theme.dart';
+import '../theme/terms.dart';
+import '../theme/zenda_ui.dart';
 import 'chat_list_screen.dart';
 import 'chat_screen.dart';
 import '../utils/responsive_builder.dart';
@@ -33,6 +40,9 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   bool _isLoading = true;
   int _parentTabIndex = 0;
 
+  /// Desktop shows the latest 7 records; "Show all" reveals the full history.
+  bool _showAllHistory = false;
+
   static const _mobileDestinations = [
     MobileNavDestination(
       icon: Icons.home_outlined,
@@ -59,6 +69,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   @override
   void initState() {
     super.initState();
+    final resume = UpdateService.instance.takeResumeSection('parent');
+    _parentTabIndex = int.tryParse(resume ?? '') ?? _parentTabIndex;
     _loadStudentsData();
   }
 
@@ -69,15 +81,19 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         widget.phoneNumber,
       );
 
+      if (!mounted) return;
       setState(() {
         if (updatedStudents.isNotEmpty) {
           _selectedStudent = updatedStudents.first;
         }
         _isLoading = false;
+        AppReady.release();
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
+        AppReady.release();
       });
     }
   }
@@ -94,7 +110,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   String get _parentUserName =>
       _activeStudent.fatherName ??
       _activeStudent.motherName ??
-      'Parent';
+      T.v.contact;
 
   void _onParentNavTap(int index) {
     if (index == 3) {
@@ -102,6 +118,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       return;
     }
     if (index == _parentTabIndex) return;
+    UpdateService.instance.navigated('parent', '$index');
     setState(() => _parentTabIndex = index);
   }
 
@@ -134,43 +151,110 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       case 2:
         return 'Messages';
       default:
-        return 'Parent Portal';
+        return _portalTitle;
     }
   }
 
+  String get _portalTitle => '${T.v.contact} portal';
+
+  // ---------------------------------------------------------------------------
+  // Derived display helpers (from already-loaded attendance history)
+  // ---------------------------------------------------------------------------
+
+  static bool _isToday(DateTime d) {
+    final n = DateTime.now();
+    return d.year == n.year && d.month == n.month && d.day == n.day;
+  }
+
+  Attendance? _todayRecord(Student student) {
+    Attendance? latest;
+    for (final a in student.attendanceHistory) {
+      if (!_isToday(a.date)) continue;
+      if (latest == null || a.date.isAfter(latest.date)) latest = a;
+    }
+    return latest;
+  }
+
+  List<Attendance> _sortedHistory(Student student) =>
+      List<Attendance>.from(student.attendanceHistory)
+        ..sort((a, b) => b.date.compareTo(a.date));
+
+  static bool _hasTime(DateTime d) => d.hour != 0 || d.minute != 0;
+
+  static ZTone _toneFor(AttendanceStatus status) {
+    switch (status) {
+      case AttendanceStatus.present:
+        return ZTone.good;
+      case AttendanceStatus.late:
+        return ZTone.warn;
+      case AttendanceStatus.absent:
+        return ZTone.bad;
+      case AttendanceStatus.unknown:
+        return ZTone.neutral;
+    }
+  }
+
+  static String _labelFor(AttendanceStatus status) {
+    switch (status) {
+      case AttendanceStatus.present:
+        return 'Present';
+      case AttendanceStatus.late:
+        return 'Late';
+      case AttendanceStatus.absent:
+        return 'Absent';
+      case AttendanceStatus.unknown:
+        return 'Unknown';
+    }
+  }
+
+  void _openSchoolChat(Student student) {
+    if (student.id == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder:
+            (context) => ChatScreen(
+              student: student,
+              userType: MessageSender.parent,
+              userName: _parentUserName,
+            ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Build
+  // ---------------------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-
     if (_isLoading) {
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
-      );
+      return const Scaffold(body: ZLoading());
     }
 
     if (widget.students.isEmpty) {
       return Scaffold(
         appBar: AppBar(
-          title: const Text('Parent Portal'),
+          title: Text(_portalTitle),
           actions: const [ThemeSwitcher()],
         ),
         body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.info_outline,
-                  size: 64, color: colorScheme.onSurfaceVariant),
-              const SizedBox(height: 16),
-              Text(
-                'No students found',
-                style: TextStyle(color: colorScheme.onSurface, fontSize: 18),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: ZEmpty(
+                icon: Icons.person_search_outlined,
+                title: 'No ${T.v.l(T.v.members)} found',
+                message:
+                    'No ${T.v.l(T.v.member)} is linked to this phone number yet.',
+                action: OutlinedButton.icon(
+                  onPressed: _logout,
+                  icon: const Icon(Icons.logout_rounded, size: 18),
+                  label: const Text('Logout'),
+                ),
               ),
-              const SizedBox(height: 8),
-              TextButton(
-                onPressed: _logout,
-                child: const Text('Logout'),
-              ),
-            ],
+            ),
           ),
         ),
       );
@@ -209,31 +293,31 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     }
   }
 
+  /// Tooltip only; the button itself just says "Message".
+  String get _messageOrgLabel => 'Message the ${T.v.l(T.v.org)}';
+
+  Widget _buildHeader({List<Widget> actions = const []}) {
+    return ZPageHeader(title: 'Today', actions: actions);
+  }
+
+  Widget _messageButton(Student student) => ElevatedButton.icon(
+    onPressed: () => _openSchoolChat(student),
+    icon: const Icon(Icons.chat_bubble_outline, size: 18),
+    label: const Text('Message'),
+  );
+
   Widget _buildDesktopLayout(BuildContext context) {
     final student = _activeStudent;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Parent Portal'),
+        title: Text(_portalTitle),
         actions: [
           const ThemeSwitcher(),
           IconButton(
             icon: const Icon(Icons.chat_bubble_outline),
-            onPressed: () {
-              if (student.id != null) {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => ChatScreen(
-                      student: student,
-                      userType: MessageSender.parent,
-                      userName: _parentUserName,
-                    ),
-                  ),
-                );
-              }
-            },
-            tooltip: 'Chat with School',
+            onPressed: () => _openSchoolChat(student),
+            tooltip: _messageOrgLabel,
           ),
           IconButton(
             icon: const Icon(Icons.logout),
@@ -243,64 +327,61 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         ],
       ),
       body: SafeArea(
-        child: Column(
-          children: [
-            if (widget.students.length > 1) _buildChildSelector(context),
-            Expanded(
-              child: ListView(
-                padding: EdgeInsets.all(context.spacingMd),
-                children: [
-                  _buildProfileCard(context, student),
-                  SizedBox(height: context.spacingMd),
-                  ..._buildAttendanceSection(context, student),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final side =
+                constraints.maxWidth > 1128
+                    ? (constraints.maxWidth - 1080) / 2
+                    : 24.0;
+            return ListView(
+              padding: EdgeInsets.fromLTRB(side, 20, side, 24),
+              children: [
+                _buildHeader(actions: [_messageButton(student)]),
+                const SizedBox(height: 16),
+                if (widget.students.length > 1) ...[
+                  _buildChildSelector(context),
+                  const SizedBox(height: 12),
                 ],
-              ),
-            ),
-          ],
+                _buildTodayCard(context, student),
+                const SizedBox(height: 16),
+                ..._buildAttendanceSection(context, student, collapsible: true),
+              ],
+            );
+          },
         ),
       ),
     );
   }
 
   Widget _buildChildSelector(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: EdgeInsets.all(context.spacingMd),
-      color: colorScheme.surfaceContainer,
-      child: DropdownButtonFormField<Student>(
-        value: _activeStudent,
-        decoration: const InputDecoration(
-          labelText: 'Select Child',
-        ),
-        items: widget.students.map((s) {
-          return DropdownMenuItem<Student>(
-            value: s,
-            child: Text(s.name),
-          );
-        }).toList(),
-        onChanged: (Student? newStudent) {
-          setState(() {
-            _selectedStudent = newStudent;
-          });
-        },
-      ),
+    final index = widget.students.indexWhere(
+      (s) => identical(s, _activeStudent) ||
+          (s.id != null && s.id == _activeStudent.id),
+    );
+    return ZFilterChips(
+      labels: [for (final s in widget.students) s.name],
+      selected: index < 0 ? 0 : index,
+      onSelected: (i) {
+        setState(() {
+          _selectedStudent = widget.students[i];
+        });
+      },
     );
   }
 
   Widget _buildHomeTab(BuildContext context) {
     final student = _activeStudent;
     return SafeArea(
-      child: Column(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
         children: [
-          if (widget.students.length > 1) _buildChildSelector(context),
-          Expanded(
-            child: ListView(
-              padding: EdgeInsets.all(context.spacingMd),
-              children: [
-                _buildProfileCard(context, student),
-              ],
-            ),
-          ),
+          _buildHeader(actions: [_messageButton(student)]),
+          const SizedBox(height: 14),
+          if (widget.students.length > 1) ...[
+            _buildChildSelector(context),
+            const SizedBox(height: 12),
+          ],
+          _buildTodayCard(context, student),
         ],
       ),
     );
@@ -309,103 +390,132 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   Widget _buildAttendanceTab(BuildContext context) {
     final student = _activeStudent;
     return SafeArea(
-      child: Column(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
         children: [
-          if (widget.students.length > 1) _buildChildSelector(context),
-          Expanded(
-            child: ListView(
-              padding: EdgeInsets.all(context.spacingMd),
-              children: _buildAttendanceSection(context, student),
-            ),
+          ZPageHeader(title: student.name),
+          const SizedBox(height: 14),
+          if (widget.students.length > 1) ...[
+            _buildChildSelector(context),
+            const SizedBox(height: 12),
+          ],
+          // Dedicated history tab: show every record, not just the latest 7.
+          ..._buildAttendanceSection(context, student),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sections
+  // ---------------------------------------------------------------------------
+
+  /// Today: who, their ID / shifts, and today's check-in (time + status).
+  Widget _buildTodayCard(BuildContext context, Student student) {
+    final s = Theme.of(context).colorScheme;
+    final today = _todayRecord(student);
+    final shifts = student.sessionIds.length;
+    final status = today?.status;
+    final time =
+        today != null &&
+                status != AttendanceStatus.absent &&
+                _hasTime(today.date)
+            ? DateFormat.Hm().format(today.date)
+            : '—';
+    final meta = [
+      if ((student.registrationNumber ?? '').isNotEmpty)
+        student.registrationNumber!,
+      shifts == 0
+          ? 'No ${T.v.l(T.v.shift)}'
+          : '$shifts ${T.v.l(shifts == 1 ? T.v.shift : T.v.shifts)}',
+    ];
+
+    return ZCard(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            DateFormat('EEE d MMM').format(DateTime.now()),
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: zMeta(context)),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              ZAvatar(student.name, size: 44),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      student.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: s.onSurface,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          for (var i = 0; i < meta.length; i++) ...[
+                            if (i > 0) const TextSpan(text: ' · '),
+                            TextSpan(
+                              text: meta[i],
+                              style:
+                                  i == 0 && meta.length > 1
+                                      ? AppTheme.mono(fontSize: 12, color: zMeta(context))
+                                      : null,
+                            ),
+                          ],
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: zMeta(context)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(time, style: AppTheme.mono(fontSize: 15, color: s.onSurface)),
+                  const SizedBox(height: 3),
+                  status == null || status == AttendanceStatus.unknown
+                      ? const ZTag('Not in yet')
+                      : ZTag(_labelFor(status), tone: _toneFor(status)),
+                ],
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _buildProfileCard(BuildContext context, Student student) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Card(
-      child: Padding(
-        padding: EdgeInsets.all(context.spacingMd),
-        child: Row(
-          children: [
-            CircleAvatar(
-              backgroundColor: colorScheme.primary,
-              radius: 30,
-              child: Text(
-                student.name[0].toUpperCase(),
-                style: TextStyle(
-                  color: colorScheme.onPrimary,
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-            SizedBox(width: context.spacingMd),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    student.name,
-                    style: TextStyle(
-                      color: colorScheme.onSurface,
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  SizedBox(height: context.spacingXs),
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.class_,
-                        size: 16,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                      SizedBox(width: context.spacingXs),
-                      Text(
-                        student.sessionIds.isEmpty
-                            ? 'No session'
-                            : '${student.sessionIds.length} session${student.sessionIds.length == 1 ? '' : 's'}',
-                        style: TextStyle(
-                          color: colorScheme.onSurfaceVariant,
-                          fontSize: 14,
-                        ),
-                      ),
-                      if (student.registrationNumber != null) ...[
-                        SizedBox(width: context.spacingMd),
-                        Icon(
-                          Icons.badge,
-                          size: 16,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                        SizedBox(width: context.spacingXs),
-                        Text(
-                          student.registrationNumber!,
-                          style: TextStyle(
-                            color: colorScheme.onSurfaceVariant,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _buildAttendanceSection(BuildContext context, Student student) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final attendanceData =
-        student.attendanceHistory.isEmpty
-            ? <Attendance>[]
-            : student.attendanceHistory;
+  /// [collapsible] (desktop overview) shows the latest 7 records with a
+  /// one-tap "Show all" toggle; otherwise every record is listed.
+  List<Widget> _buildAttendanceSection(
+    BuildContext context,
+    Student student, {
+    bool collapsible = false,
+  }) {
+    const recentCount = 7;
+    final attendanceData = _sortedHistory(student);
+    final collapsed = collapsible && !_showAllHistory;
+    final shown =
+        collapsed
+            ? attendanceData.take(recentCount).toList()
+            : attendanceData;
+    final showToggle = collapsible && attendanceData.length > recentCount;
 
     final present =
         attendanceData
@@ -416,259 +526,160 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     final absent =
         attendanceData.where((a) => a.status == AttendanceStatus.absent).length;
     final total = attendanceData.length;
-    final presentPercentage = total > 0 ? (present / total * 100) : 0.0;
+    final rate = total > 0 ? (present / total * 100) : 0.0;
+    final scheme = Theme.of(context).colorScheme;
+
+    Widget segment(int n, Color color) =>
+        Expanded(flex: n, child: ColoredBox(color: color));
+    Widget legend(Color color, String label, int n) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 8,
+          height: 8,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 6),
+        Text(label, style: TextStyle(fontSize: 12.5, color: zMeta(context))),
+        const SizedBox(width: 5),
+        Text(
+          '$n',
+          style: AppTheme.mono(fontSize: 13, color: scheme.onSurface)
+              .copyWith(fontWeight: FontWeight.w600),
+        ),
+      ],
+    );
 
     return [
-      Card(
-        child: Padding(
-          padding: EdgeInsets.all(context.spacingMd),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Attendance Statistics',
-                style: TextStyle(
-                  color: colorScheme.onSurface,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              SizedBox(height: context.spacingMd),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildStatCard(
-                      'Present',
-                      present,
-                      total,
-                      Colors.green,
-                      context,
-                    ),
-                  ),
-                  SizedBox(width: context.spacingSm),
-                  Expanded(
-                    child: _buildStatCard(
-                      'Late',
-                      late,
-                      total,
-                      Colors.orange,
-                      context,
-                    ),
-                  ),
-                  SizedBox(width: context.spacingSm),
-                  Expanded(
-                    child: _buildStatCard(
-                      'Absent',
-                      absent,
-                      total,
-                      Colors.red,
-                      context,
-                    ),
-                  ),
-                ],
-              ),
-              SizedBox(height: context.spacingMd),
-              Container(
-                padding: EdgeInsets.all(context.spacingSm),
-                decoration: BoxDecoration(
-                  color: Colors.green.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'Overall Attendance Rate',
-                      style: TextStyle(color: colorScheme.onSurface),
-                    ),
-                    Text(
-                      '${presentPercentage.toStringAsFixed(1)}%',
-                      style: const TextStyle(
-                        color: Colors.green,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 18,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-      SizedBox(height: context.spacingMd),
-      Card(
-        child: Padding(
-          padding: EdgeInsets.all(context.spacingMd),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Recent Attendance',
-                style: TextStyle(
-                  color: colorScheme.onSurface,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              SizedBox(height: context.spacingMd),
-              attendanceData.isEmpty
-                  ? Padding(
-                    padding: EdgeInsets.all(context.spacingMd),
-                    child: Center(
-                      child: Column(
-                        children: [
-                          Icon(
-                            Icons.calendar_today,
-                            size: 48,
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                          SizedBox(height: context.spacingSm),
-                          Text(
-                            'No attendance records yet',
-                            style: TextStyle(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                  : ListView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount:
-                        attendanceData.length > 7 ? 7 : attendanceData.length,
-                    itemBuilder: (context, index) {
-                      final attendance = attendanceData[index];
-                      return _buildAttendanceItem(attendance, context);
-                    },
-                  ),
-            ],
-          ),
-        ),
-      ),
-    ];
-  }
-
-  Widget _buildStatCard(
-    String label,
-    int count,
-    int total,
-    Color color,
-    BuildContext context,
-  ) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final percentage = total > 0 ? (count / total * 100) : 0.0;
-    return Container(
-      padding: EdgeInsets.all(context.spacingSm),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: color.withValues(alpha: 0.3)),
-      ),
-      child: Column(
-        children: [
-          Text(
-            '$count',
-            style: TextStyle(
-              color: color,
-              fontSize: 24,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          SizedBox(height: context.spacingXs),
-          Text(
-            label,
-            style: TextStyle(
-              color: colorScheme.onSurfaceVariant,
-              fontSize: 12,
-            ),
-          ),
-          SizedBox(height: context.spacingXs),
-          Text(
-            '${percentage.toStringAsFixed(1)}%',
-            style: TextStyle(
-              color: color,
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildAttendanceItem(Attendance attendance, BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    Color statusColor;
-    IconData statusIcon;
-    String statusText;
-
-    switch (attendance.status) {
-      case AttendanceStatus.present:
-        statusColor = Colors.green;
-        statusIcon = Icons.check_circle;
-        statusText = 'Present';
-        break;
-      case AttendanceStatus.late:
-        statusColor = Colors.orange;
-        statusIcon = Icons.access_time;
-        statusText = 'Late';
-        break;
-      case AttendanceStatus.absent:
-        statusColor = Colors.red;
-        statusIcon = Icons.cancel;
-        statusText = 'Absent';
-        break;
-      default:
-        statusColor = colorScheme.onSurfaceVariant;
-        statusIcon = Icons.help_outline;
-        statusText = 'Unknown';
-    }
-
-    return Container(
-      margin: EdgeInsets.only(bottom: context.spacingSm),
-      padding: EdgeInsets.all(context.spacingSm),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: statusColor.withValues(alpha: 0.3)),
-      ),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.2),
-              shape: BoxShape.circle,
-            ),
-            child: Icon(statusIcon, color: statusColor, size: 20),
-          ),
-          SizedBox(width: context.spacingMd),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      // One summary: single-hue bar (present · late · absent) + counts.
+      ZCard(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
               children: [
-                Text(
-                  DateFormat('EEEE, MMMM d, yyyy').format(attendance.date),
-                  style: TextStyle(
-                    color: colorScheme.onSurface,
-                    fontWeight: FontWeight.bold,
+                Expanded(
+                  child: Text(
+                    'Attendance',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
                   ),
                 ),
-                SizedBox(height: context.spacingXs),
                 Text(
-                  statusText,
-                  style: TextStyle(
-                    color: statusColor,
-                    fontSize: 14,
-                  ),
+                  '${rate.toStringAsFixed(0)}%',
+                  style: AppTheme.mono(fontSize: 15, color: scheme.onSurface)
+                      .copyWith(fontWeight: FontWeight.w600),
+                ),
+                Text(
+                  ' present',
+                  style: TextStyle(fontSize: 12.5, color: zMeta(context)),
                 ),
               ],
             ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: SizedBox(
+                height: 8,
+                child:
+                    total == 0
+                        ? ColoredBox(color: scheme.surfaceContainer)
+                        : Row(
+                          children: [
+                            if (present > 0) segment(present, scheme.onSurface),
+                            if (late > 0) segment(late, AppColors.orangeMid),
+                            if (absent > 0) segment(absent, AppColors.orangeAction),
+                            if (total - present - late - absent > 0)
+                              segment(
+                                total - present - late - absent,
+                                scheme.surfaceContainer,
+                              ),
+                          ],
+                        ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 16,
+              runSpacing: 6,
+              children: [
+                legend(scheme.onSurface, 'Present', present),
+                legend(AppColors.orangeMid, 'Late', late),
+                legend(AppColors.orangeAction, 'Absent', absent),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      ZSectionTitle(
+        collapsed ? 'Recent' : 'History',
+        count: shown.length,
+        trailing:
+            showToggle
+                ? TextButton(
+                  onPressed:
+                      () => setState(() => _showAllHistory = !_showAllHistory),
+                  child: Text(
+                    collapsed
+                        ? 'Show all ${attendanceData.length}'
+                        : 'Show less',
+                  ),
+                )
+                : null,
+      ),
+      if (attendanceData.isEmpty)
+        ZEmpty(
+          icon: Icons.calendar_today_outlined,
+          title: 'No records yet',
+          action: OutlinedButton.icon(
+            onPressed: () => _openSchoolChat(student),
+            icon: const Icon(Icons.chat_bubble_outline, size: 18),
+            label: const Text('Message'),
           ),
-        ],
+        )
+      else
+        ZListCard(
+          children: [
+            for (final attendance in shown)
+              _buildAttendanceItem(attendance, context),
+          ],
+        ),
+    ];
+  }
+
+  Widget _buildAttendanceItem(Attendance attendance, BuildContext context) {
+    // The date box already shows day + month: meta is just the year (when
+    // not this year); the trailing element is check-in time + status.
+    final d = attendance.date;
+    final scheme = Theme.of(context).colorScheme;
+    return ZListRow(
+      leading: ZDateBox(attendance.date),
+      title: DateFormat('EEEE').format(attendance.date),
+      subtitle: d.year != DateTime.now().year ? '${d.year}' : null,
+      trailing: Padding(
+        padding: const EdgeInsets.only(right: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _hasTime(d) ? DateFormat.Hm().format(d) : '—',
+              style: AppTheme.mono(fontSize: 13, color: scheme.onSurface),
+            ),
+            const SizedBox(height: 3),
+            ZTag(
+              _labelFor(attendance.status),
+              tone: _toneFor(attendance.status),
+            ),
+          ],
+        ),
       ),
     );
   }

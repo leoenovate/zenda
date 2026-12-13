@@ -7,10 +7,21 @@ import '../../models/teacher.dart';
 import '../../services/device_enrollment_lookup_service.dart';
 import '../../services/firebase_service.dart';
 import '../../services/role_constants.dart';
+import '../../theme/terms.dart';
+import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
+import '../../widgets/admin/enrollment_participant.dart';
+import '../../widgets/admin/person_device_enroll_dialog.dart';
+import '../../widgets/admin/pin_dialog.dart';
 import '../../widgets/admin/role_dropdown.dart';
 
+/// Label for a lead's free-text `subject` field: "Subject" for schools,
+/// "Speciality" for every other kind of organisation.
+String leadSubjectLabel() =>
+    T.v.type == OrgType.school ? 'Subject' : 'Speciality';
+
+/// Screen for `teachers/` records, shown to users as [Vocab.leads].
 class TeachersScreen extends StatefulWidget {
   final List<School> schools;
   final VoidCallback? onDataChanged;
@@ -43,7 +54,6 @@ class _TeachersScreenState extends State<TeachersScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _isLoading = true);
     try {
       final results = await Future.wait([
         FirebaseService.getTeachers(),
@@ -62,7 +72,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
       if (!mounted) return;
       setState(() => _isLoading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading teachers: $e')),
+        SnackBar(content: Text('Load failed: $e')),
       );
     }
   }
@@ -105,127 +115,181 @@ class _TeachersScreenState extends State<TeachersScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const AdminListSkeleton();
     }
 
     final filtered = _filtered;
+    final scoped = _schoolFilter == 'all'
+        ? _teachers
+        : _teachers.where((t) => t.schoolId == _schoolFilter).toList();
+    final enrollable = filtered.where((t) => t.isActive).toList();
+    final enrolled = enrollable
+        .where((t) =>
+            _enrollments.findEnrollments([t.employeeId, t.id]).isNotEmpty)
+        .length;
+
+    final v = T.v;
     return AdminListScaffold(
-      title: 'Teachers',
-      subtitle: widget.showSchoolFilter
-          ? 'Manage teaching staff across schools'
-          : 'Manage teaching staff',
-      searchHint: 'Search by name, email, subject, or ID...',
+      title: adminCountTitle(scoped.length, v.lead, v.leads),
+      searchHint: 'Search name or ID',
       searchQuery: _searchQuery,
       onSearchChanged: (v) => setState(() => _searchQuery = v),
       schools: widget.schools,
       schoolFilter: _schoolFilter,
       onSchoolFilterChanged: (v) => setState(() => _schoolFilter = v),
       showSchoolFilter: widget.showSchoolFilter && widget.schools.length > 1,
-      addButtonLabel: 'Add Teacher',
       onAddPressed: () => _showFormDialog(),
+      countLine: enrollable.isEmpty
+          ? null
+          : AdminCountLine([
+              (enrolled, 'enrolled'),
+              (enrolled == enrollable.length
+                  ? null
+                  : enrollable.length - enrolled, 'to enroll'),
+            ]),
       listContent: filtered.isEmpty
-          ? const AdminEmptyState(icon: Icons.person_outline, message: 'No teachers found')
-          : AdminListCard(
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                separatorBuilder: (_, __) =>
-                    Divider(height: 1, color: Theme.of(context).colorScheme.outlineVariant),
-                itemBuilder: (_, i) => _buildRow(filtered[i]),
-              ),
-            ),
-    );
-  }
-
-  Widget _buildRow(Teacher t) {
-    final schoolName = widget.schools
-        .firstWhere((s) => s.id == t.schoolId,
-            orElse: () => const School(name: 'Unknown school'))
-        .name;
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(
-            backgroundColor: Colors.purple.withOpacity(0.15),
-            radius: 20,
-            child: Text(
-              t.name.isNotEmpty ? t.name[0].toUpperCase() : '?',
-              style: const TextStyle(
-                color: Colors.purple,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  t.name,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
+          ? (_teachers.isEmpty
+              ? ZEmpty(
+                  icon: Icons.supervisor_account_outlined,
+                  title: 'No ${v.l(v.leads)} yet',
+                  action: OutlinedButton.icon(
+                    onPressed: () => _showFormDialog(),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text('Add ${v.l(v.lead)}'),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  [
-                    if (widget.showSchoolFilter && widget.schools.length > 1)
-                      schoolName,
-                    if (t.subject != null) t.subject!,
-                    if ((_roleLabel(t) ?? '').isNotEmpty) _roleLabel(t)!,
-                    if (t.email != null) t.email!,
-                  ].where((s) => s.isNotEmpty).join(' · '),
-                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12),
-                ),
+                )
+              : ZEmpty(
+                  icon: Icons.search_off_rounded,
+                  title: 'No matches',
+                  action: OutlinedButton(
+                    onPressed: () => setState(() {
+                      _searchQuery = '';
+                      _schoolFilter = 'all';
+                    }),
+                    child: const Text('Clear filters'),
+                  ),
+                ))
+          : ZListCard(
+              children: [
+                for (final t in filtered)
+                  KeyedSubtree(
+                    key: ValueKey(t.id ?? t.name),
+                    child: _buildRow(t),
+                  ),
               ],
             ),
-          ),
-          Builder(
-            builder: (_) {
-              final hits = _enrollments.findEnrollments([t.employeeId, t.id]);
-              if (hits.isEmpty) return const SizedBox.shrink();
-              return Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: EnrolledBadge(enrollments: hits),
-              );
-            },
-          ),
-          if (!t.isActive)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Text(
-                'INACTIVE',
-                style: TextStyle(
-                  color: Colors.red,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          IconButton(
-            icon: Icon(Icons.edit, size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
-            onPressed: () => _showFormDialog(teacher: t),
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-            onPressed: () => _confirmDelete(t),
-          ),
-        ],
-      ),
     );
   }
 
-  void _showFormDialog({Teacher? teacher}) {
+  /// avatar · name / `role · speciality · ID` · Enrolled or Enroll · ⋮
+  Widget _buildRow(Teacher t) {
+    final schoolName = widget.schools
+        .where((s) => s.id == t.schoolId)
+        .map((s) => s.name)
+        .firstOrNull;
+    final hits = _enrollments.findEnrollments([t.employeeId, t.id]);
+    final enrolled = hits.isNotEmpty;
+    final hasId = (t.employeeId ?? '').trim().isNotEmpty;
+
+    return AdminPersonRow(
+      onTap: () => _showFormDialog(teacher: t),
+      name: t.name,
+      meta: [
+        _roleLabel(t),
+        t.subject,
+        if (t.hasPin) 'PIN',
+        if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
+      ],
+      code: t.employeeId,
+      trailing: t.isActive
+          ? EnrollTrailing(
+              enrolled: enrolled,
+              enrollments: hits,
+              onEnroll: () => _enroll(t),
+            )
+          : const ZTag('Inactive', tone: ZTone.warn),
+      menu: [
+        if (enrolled && t.isActive)
+          AdminRowMenuItem(
+            label: 'Enroll again',
+            icon: Icons.fingerprint_rounded,
+            onSelected: () => _enroll(t),
+          ),
+        AdminRowMenuItem(
+          label: 'Sign-in PIN',
+          icon: Icons.pin_outlined,
+          enabled: t.id != null && hasId,
+          tooltip: hasId ? null : 'Add an ID first',
+          onSelected: () async {
+            final changed = await showSetPinDialog(
+              context,
+              kind: AuthRoles.kindTeacher,
+              personId: t.id!,
+              name: t.name,
+              hasPin: t.hasPin,
+            );
+            if (changed != null && mounted) _load();
+          },
+        ),
+        AdminRowMenuItem(
+          label: 'Delete',
+          icon: Icons.delete_outline_rounded,
+          danger: true,
+          onSelected: () => _confirmDelete(t),
+        ),
+      ],
+    );
+  }
+
+  /// Person-first fingerprint enrollment: Enroll → tap a device (2 taps).
+  Future<void> _enroll(Teacher t) async {
+    if (!t.isActive) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${t.name} is inactive')),
+      );
+      return;
+    }
+    final result = await enrollPersonOnDevice(
+      context,
+      participant: EnrollmentParticipant.fromTeacher(t),
+      schoolId: t.schoolId,
+    );
+    if (result == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${t.name} enrolled')),
+    );
+    unawaited(_loadEnrollments());
+  }
+
+  Future<void> _showFormDialog({Teacher? teacher}) async {
+    final saved = await showTeacherFormDialog(
+      context,
+      teacher: teacher,
+      schools: widget.schools,
+      roles: _roles,
+    );
+    if (!saved || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+
+  Future<void> _confirmDelete(Teacher t) async {
+    final deleted = await confirmDeleteTeacher(context, t);
+    if (!deleted || !mounted) return;
+    await _load();
+    widget.onDataChanged?.call();
+  }
+}
+
+/// Add / edit form for a `teachers/` record (shown as [Vocab.lead]).
+/// Shared by the leads screen and the People page. Resolves to true once
+/// the record was saved.
+Future<bool> showTeacherFormDialog(
+  BuildContext context, {
+  Teacher? teacher,
+  required List<School> schools,
+  required List<Role> roles,
+}) async {
     final nameController = TextEditingController(text: teacher?.name ?? '');
     final emailController = TextEditingController(text: teacher?.email ?? '');
     final phoneController = TextEditingController(text: teacher?.phone ?? '');
@@ -236,27 +300,28 @@ class _TeachersScreenState extends State<TeachersScreen> {
     bool isActive = teacher?.isActive ?? true;
     bool isSaving = false;
     final isEdit = teacher != null;
+    final v = T.v;
 
-    if (schoolId == null && widget.schools.isNotEmpty) {
-      schoolId = widget.schools.first.id;
+    if (schoolId == null && schools.isNotEmpty) {
+      schoolId = schools.first.id;
     }
     // Clear the selection only if the role no longer exists in the
     // loaded list. Don't gate on appliesTo (any role can be assigned
     // to any kind) or strict schoolId equality (legacy data may have
     // mismatched schoolId fields).
     if (selectedRoleId != null &&
-        !_roles.any((r) => r.id == selectedRoleId)) {
+        !roles.any((r) => r.id == selectedRoleId)) {
       selectedRoleId = null;
     }
 
-    showDialog(
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (dialogCtx) => StatefulBuilder(
         builder: (dialogCtx, setStateDialog) => AlertDialog(
           backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
           title: Text(
-            isEdit ? 'Edit Teacher' : 'Add Teacher',
+            isEdit ? 'Edit ${v.l(v.lead)}' : 'Add ${v.l(v.lead)}',
             style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
           ),
           content: SizedBox(
@@ -268,16 +333,16 @@ class _TeachersScreenState extends State<TeachersScreen> {
                   TextField(
                     controller: nameController,
                     style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                    decoration: adminInputDecoration('Full Name', required: true),
+                    decoration: adminInputDecoration('Name', required: true),
                   ),
                   const SizedBox(height: 16),
-                  if (widget.schools.length > 1) ...[
+                  if (schools.length > 1) ...[
                     DropdownButtonFormField<String?>(
-                      value: schoolId,
-                      decoration: adminInputDecoration('School', required: true),
+                      initialValue: schoolId,
+                      decoration: adminInputDecoration(v.org, required: true),
                       dropdownColor: Theme.of(dialogCtx).colorScheme.surface,
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                      items: widget.schools
+                      items: schools
                           .map((s) => DropdownMenuItem<String?>(
                                 value: s.id,
                                 child: Text(s.name),
@@ -304,7 +369,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
                   TextField(
                     controller: subjectController,
                     style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-                    decoration: adminInputDecoration('Subject'),
+                    decoration: adminInputDecoration(leadSubjectLabel()),
                   ),
                   const SizedBox(height: 16),
                   TextField(
@@ -314,7 +379,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
                   ),
                   const SizedBox(height: 16),
                   RoleDropdown(
-                    roles: _roles,
+                    roles: roles,
                     kind: AuthRoles.kindTeacher,
                     schoolId: schoolId,
                     selectedRoleId: selectedRoleId,
@@ -324,7 +389,6 @@ class _TeachersScreenState extends State<TeachersScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     value: isActive,
-                    activeColor: Theme.of(context).colorScheme.primary,
                     title: Text('Active', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
                     onChanged: (v) => setStateDialog(() => isActive = v),
                   ),
@@ -343,7 +407,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
                   : () async {
                       if (nameController.text.trim().isEmpty || schoolId == null) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Name and school are required')),
+                          SnackBar(content: Text('Name and ${v.l(v.org)} required')),
                         );
                         return;
                       }
@@ -374,74 +438,75 @@ class _TeachersScreenState extends State<TeachersScreen> {
                         } else {
                           await FirebaseService.addTeacher(updated);
                         }
-                        if (!mounted) return;
-                        Navigator.pop(dialogCtx);
+                        if (!dialogCtx.mounted) return;
+                        Navigator.pop(dialogCtx, true);
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text(isEdit ? 'Teacher updated' : 'Teacher added'),
+                            content: Text(isEdit ? '${v.lead} updated' : '${v.lead} added'),
                           ),
                         );
-                        await _load();
-                        widget.onDataChanged?.call();
                       } catch (e) {
-                        setStateDialog(() => isSaving = false);
+                        if (dialogCtx.mounted) {
+                          setStateDialog(() => isSaving = false);
+                        }
+                        if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text('Error: $e')),
                         );
                       }
                     },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.primary,
-                foregroundColor: Colors.white,
-              ),
-              child: Text(isSaving ? 'Saving...' : (isEdit ? 'Update' : 'Add')),
+              child: Text(isSaving ? 'Saving…' : (isEdit ? 'Save' : 'Add')),
             ),
           ],
         ),
       ),
     );
-  }
+    return saved == true;
+}
 
-  void _confirmDelete(Teacher t) {
-    showDialog(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
-        title: Text('Delete Teacher', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
-        content: Text(
-          'Delete "${t.name}"? This action cannot be undone.',
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx),
-            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              try {
-                await FirebaseService.deleteTeacher(t.id!);
-                if (!mounted) return;
-                Navigator.pop(dialogCtx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Teacher deleted')),
-                );
-                await _load();
-                widget.onDataChanged?.call();
-              } catch (e) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Error: $e')),
-                );
-              }
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('Delete'),
-          ),
-        ],
+/// Confirm + delete a `teachers/` record. Resolves to true once deleted.
+Future<bool> confirmDeleteTeacher(BuildContext context, Teacher t) async {
+  final v = T.v;
+  final deleted = await showDialog<bool>(
+    context: context,
+    builder: (dialogCtx) => AlertDialog(
+      backgroundColor: Theme.of(dialogCtx).colorScheme.surface,
+      title: Text('Delete ${t.name}?', style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
+      content: Text(
+        "This can't be undone.",
+        style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
       ),
-    );
-  }
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogCtx),
+          child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+        ),
+        ElevatedButton(
+          onPressed: () async {
+            try {
+              await FirebaseService.deleteTeacher(t.id!);
+              if (!dialogCtx.mounted) return;
+              Navigator.pop(dialogCtx, true);
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('${v.lead} deleted')),
+              );
+            } catch (e) {
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Error: $e')),
+              );
+            }
+          },
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Theme.of(context).colorScheme.error,
+            foregroundColor: Theme.of(context).colorScheme.onError,
+          ),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+  return deleted == true;
 }
