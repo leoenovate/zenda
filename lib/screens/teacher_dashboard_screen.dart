@@ -3,6 +3,7 @@ import '../widgets/z_loading.dart';
 import 'package:intl/intl.dart';
 
 import '../models/attendance.dart';
+import '../models/device.dart';
 import '../models/student.dart';
 import '../services/app_update/update_service.dart';
 import '../services/auth_service.dart';
@@ -15,6 +16,8 @@ import '../theme/terms.dart';
 import '../theme/zenda_ui.dart';
 import '../utils/responsive_builder.dart';
 import '../widgets/dashboard/attendance_dashboard.dart';
+import '../widgets/map/on_the_way_card.dart';
+import '../widgets/shift/my_shift_card.dart';
 import '../widgets/navigation/mobile_bottom_nav_shell.dart';
 import '../widgets/navigation/mobile_nav_sheet.dart';
 import '../widgets/theme/theme_switcher.dart';
@@ -30,6 +33,9 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
   final TextEditingController _searchController = TextEditingController();
   List<Student> _students = [];
   List<Student> _filteredStudents = [];
+
+  /// The organisation's scanners (pins for the "On the way" map).
+  List<Device> _devices = const [];
   bool _isLoading = true;
   bool _showingAllSchoolStudents = false;
   int _teacherTabIndex = 0;
@@ -74,6 +80,7 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
       setState(() {
         _isLoading = true;
       });
+      _loadDevices();
     }
 
     try {
@@ -138,6 +145,17 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
       );
     }
   }
+
+  /// Optional: a failed read just leaves the map without pins.
+  Future<void> _loadDevices() async {
+    try {
+      final devices = await FirebaseService.getDevices();
+      if (!mounted) return;
+      setState(() => _devices = devices);
+    } catch (_) {}
+  }
+
+  String? get _orgId => AuthService.currentSession?.schoolId;
 
   List<Student> _matching(List<Student> students) {
     final query = _searchController.text.trim().toLowerCase();
@@ -319,7 +337,9 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
         ),
         const SizedBox(height: 14),
         if (_showingAllSchoolStudents) _InfoBanner(text: _noGroupBannerText),
+        const MyShiftCard(),
         _buildTodayCard(context),
+        OnTheWayCard(schoolId: _orgId, devices: _devices),
         const SizedBox(height: 16),
         AttendanceDashboard(students: _students),
       ],
@@ -385,7 +405,9 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
                           const SizedBox(height: 16),
                           if (_showingAllSchoolStudents)
                             _InfoBanner(text: _noGroupBannerText),
+                          const MyShiftCard(),
                           _buildTodayCard(context),
+                          OnTheWayCard(schoolId: _orgId, devices: _devices),
                           const SizedBox(height: 16),
                           ..._buildStudentSection(context),
                           const SizedBox(height: 16),

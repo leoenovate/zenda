@@ -15,6 +15,9 @@ class Teacher {
   final String? roleId;
 
   final bool isActive;
+
+  /// Has an app PIN (ID + PIN sign-in); read from `pinHash`.
+  final bool hasPin;
   final DateTime? createdAt;
 
   const Teacher({
@@ -28,6 +31,7 @@ class Teacher {
     this.employeeId,
     this.roleId,
     this.isActive = true,
+    this.hasPin = false,
     this.createdAt,
   });
 
@@ -57,6 +61,7 @@ class Teacher {
       employeeId: data['employeeId'],
       roleId: data['roleId'] as String?,
       isActive: data['isActive'] ?? true,
+      hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
       createdAt: _parseDate(data['createdAt']),
     );
   }
@@ -87,6 +92,7 @@ class Teacher {
     String? employeeId,
     String? roleId,
     bool? isActive,
+    bool? hasPin,
     DateTime? createdAt,
   }) {
     return Teacher(
@@ -100,6 +106,7 @@ class Teacher {
       employeeId: employeeId ?? this.employeeId,
       roleId: roleId ?? this.roleId,
       isActive: isActive ?? this.isActive,
+      hasPin: hasPin ?? this.hasPin,
       createdAt: createdAt ?? this.createdAt,
     );
   }

@@ -85,6 +85,7 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
         return const TeacherDashboardScreen();
       case UserRole.schoolAdmin:
       case UserRole.parent:
+      case UserRole.attendee:
       case null:
         return const SchoolAdminDashboard();
     }

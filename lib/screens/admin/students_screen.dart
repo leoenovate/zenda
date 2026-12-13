@@ -7,6 +7,7 @@ import '../../theme/terms.dart';
 import '../../theme/zenda_ui.dart';
 import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
+import '../../widgets/admin/pin_dialog.dart';
 import '../../widgets/admin/student_attendance_dialog.dart';
 import '../../widgets/admin/student_fingerprint_dialog.dart';
 import '../../widgets/student_form/add_student_dialog.dart';
@@ -152,12 +153,14 @@ class _StudentsScreenState extends State<StudentsScreen> {
     final v = T.v;
     final sessions = student.sessionIds.length;
     final enrolled = student.fingerprintData != null;
+    final hasId = (student.registrationNumber ?? '').trim().isNotEmpty;
 
     return AdminPersonRow(
       onTap: () => _editStudent(student),
       name: student.name,
       meta: [
         if (sessions > 0) '$sessions ${v.l(sessions == 1 ? v.shift : v.shifts)}',
+        if (student.hasPin) 'PIN',
       ],
       code: student.registrationNumber,
       trailing: EnrollTrailing(
@@ -176,6 +179,22 @@ class _StudentsScreenState extends State<StudentsScreen> {
             icon: Icons.fingerprint_rounded,
             onSelected: () => _enroll(student),
           ),
+        AdminRowMenuItem(
+          label: 'Sign-in PIN',
+          icon: Icons.pin_outlined,
+          enabled: student.id != null && hasId,
+          tooltip: hasId ? null : 'Add an ID first',
+          onSelected: () async {
+            final changed = await showSetPinDialog(
+              context,
+              kind: 'student',
+              personId: student.id!,
+              name: student.name,
+              hasPin: student.hasPin,
+            );
+            if (changed != null && mounted) _load();
+          },
+        ),
         AdminRowMenuItem(
           label: 'Delete',
           icon: Icons.delete_outline_rounded,

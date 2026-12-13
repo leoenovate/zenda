@@ -86,7 +86,7 @@ the email/password are not found in `users`.
 |----------------|---------------------|---------------|
 | System owner   | owner@school.com    | owner123      |
 | School admin   | admin@school.com    | admin123      |
-| Teacher        | teacher@school.com  | teacher123    |
+| Supervisor     | supervisor@zenda.rw | supervisor123 |
 | Parent         | STD001              | parent123     |
 
 Creating real accounts via **System Owner > System > Add Administrator**

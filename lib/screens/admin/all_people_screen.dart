@@ -20,6 +20,7 @@ import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
 import '../../widgets/admin/enrollment_participant.dart';
 import '../../widgets/admin/person_device_enroll_dialog.dart';
+import '../../widgets/admin/pin_dialog.dart';
 import '../../widgets/admin/student_attendance_dialog.dart';
 import '../../widgets/admin/student_fingerprint_dialog.dart';
 import 'admins_screen.dart';
@@ -108,6 +109,23 @@ class _SchoolPerson {
   bool get canEnroll => canEnrollOnDevice || canEnrollFingerprint;
 
   bool get canViewAttendance => kind == _kindStudent || kind == _kindParent;
+
+  /// `worker` / `teacher` / `student` for records that can sign in with
+  /// their ID + a PIN (sign-in accounts and contacts use passwords).
+  String? get pinKind =>
+      worker != null
+          ? AuthRoles.kindWorker
+          : teacher != null
+          ? AuthRoles.kindTeacher
+          : student != null
+          ? _kindStudent
+          : null;
+
+  bool get hasPin =>
+      worker?.hasPin ?? teacher?.hasPin ?? student?.hasPin ?? false;
+
+  /// The ID number they sign in with (employee / member ID).
+  bool get hasIdNumber => (code ?? '').trim().isNotEmpty;
 
   bool get isInactive =>
       (teacher != null && !teacher!.isActive) ||
@@ -897,7 +915,8 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
   }
 
   /// One row: avatar · name / `kind · role · CODE` · Enrolled or Enroll
-  /// (Inactive when paused) · ⋮ (attendance, reset password, delete).
+  /// (Inactive when paused) · ⋮ (attendance, sign-in PIN, reset password,
+  /// delete).
   Widget _buildRow(_SchoolPerson person) {
     final hits = _enrollments.findEnrollments(person.cardCandidates);
     final enrolled = _isEnrolled(person);
@@ -928,7 +947,7 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
     return AdminPersonRow(
       key: ValueKey('person-${person.kind}-${person.id}'),
       name: person.name,
-      meta: [_kindLabel(person.kind), ...person.meta],
+      meta: [_kindLabel(person.kind), ...person.meta, if (person.hasPin) 'PIN'],
       code: person.code,
       trailing: trailing,
       onTap: () => _edit(person),
@@ -944,6 +963,23 @@ class _AllPeopleScreenState extends State<AllPeopleScreen> {
             label: 'Enroll again',
             icon: Icons.fingerprint_rounded,
             onSelected: () => _enroll(person),
+          ),
+        if (person.pinKind != null)
+          AdminRowMenuItem(
+            label: 'Sign-in PIN',
+            icon: Icons.pin_outlined,
+            enabled: person.hasIdNumber,
+            tooltip: person.hasIdNumber ? null : 'Add an ID first',
+            onSelected: () async {
+              final changed = await showSetPinDialog(
+                context,
+                kind: person.pinKind!,
+                personId: person.id,
+                name: person.name,
+                hasPin: person.hasPin,
+              );
+              if (changed != null && mounted) _load(silent: true);
+            },
           ),
         if (user != null)
           AdminRowMenuItem(

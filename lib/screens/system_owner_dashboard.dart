@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:provider/provider.dart';
 import '../models/school.dart';
 import '../models/device.dart';
@@ -15,6 +16,7 @@ import '../services/auth_service.dart';
 import '../services/app_ready.dart';
 import '../services/auth_storage_service.dart';
 import '../services/device_heartbeat_service.dart';
+import '../services/live_location_service.dart';
 import '../services/role_constants.dart';
 import '../services/shift_board_service.dart';
 import '../theme/app_colors.dart';
@@ -23,6 +25,7 @@ import '../theme/theme_controller.dart';
 import '../theme/terms.dart';
 import '../theme/zenda_ui.dart';
 import '../utils/responsive_builder.dart';
+import '../widgets/map/location_picker.dart';
 import '../widgets/navigation/mobile_bottom_nav_shell.dart';
 import '../widgets/navigation/mobile_nav_sheet.dart';
 import '../widgets/theme/theme_switcher.dart';
@@ -69,6 +72,10 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
   final Set<String> _boardsFailed = {};
   bool _boardsScheduled = false;
 
+  // "On my way" positions per organisation (first Now rows only).
+  final Map<String, StreamSubscription<List<LiveLocation>>> _liveSubs = {};
+  final Map<String, List<LiveLocation>> _onTheWay = {};
+
   // Schools view state
   String _searchQuery = '';
   final _schoolSearch = TextEditingController();
@@ -90,6 +97,10 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
   void dispose() {
     FastRead.changes.removeListener(_loadData);
     _tick?.cancel();
+    for (final sub in _liveSubs.values) {
+      sub.cancel();
+    }
+    _liveSubs.clear();
     _schoolSearch.dispose();
     _deviceSearch.dispose();
     super.dispose();
@@ -262,6 +273,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       _selectedIndex = index;
       _mobileSchoolDetail = null;
     });
+    // "On my way" watches run only while Now is open.
+    if (index != 0) _syncLiveWatch(on: false);
     // Scanner status shown on arrival is at most ~25 s old.
     final at = _heartbeatsAt;
     if (_statusSections.contains(index) &&
@@ -866,6 +879,40 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     }
   }
 
+  /// Watches "On my way" positions for the organisations whose boards are
+  /// loaded (the first [_boardLimit] Now rows); [on] false stops them all.
+  void _syncLiveWatch({bool on = true}) {
+    final wanted = <String>{
+      if (on)
+        for (final r in _orgRows(DateTime.now()).take(_boardLimit))
+          if ((r.school.id ?? '').isNotEmpty) r.school.id!,
+    };
+    for (final id in _liveSubs.keys.toList()) {
+      if (wanted.contains(id)) continue;
+      _liveSubs.remove(id)?.cancel();
+      _onTheWay.remove(id);
+    }
+    for (final id in wanted) {
+      if (_liveSubs.containsKey(id)) continue;
+      _liveSubs[id] = LiveLocationService.watchSchool(id).listen(
+        (list) {
+          if (!mounted) return;
+          setState(() => _onTheWay[id] = list);
+        },
+        // Optional: without it the row just shows no "on the way" count.
+        onError: (_) {},
+      );
+    }
+  }
+
+  /// People sharing a fresh position for [schoolId] (rechecked on rebuild,
+  /// so a position that went stale drops out on the 30 s tick).
+  int _onTheWayCount(String? schoolId) {
+    final list = schoolId == null ? null : _onTheWay[schoolId];
+    if (list == null) return 0;
+    return list.where((l) => l.isFresh).length;
+  }
+
   // ---------------------------------------------------------------------
   // Now (owner dashboard)
   // ---------------------------------------------------------------------
@@ -877,7 +924,10 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
       _boardsScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _boardsScheduled = false;
-        if (mounted && _selectedIndex == 0) _ensureBoards();
+        if (mounted && _selectedIndex == 0) {
+          _ensureBoards();
+          _syncLiveWatch();
+        }
       });
     }
 
@@ -1240,6 +1290,17 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
         );
       }
     }
+    // "· 3 on the way": people sharing their position ("On my way").
+    final onTheWay = _onTheWayCount(row.school.id);
+    if (onTheWay > 0) {
+      metaSpans.add(const TextSpan(text: ' · '));
+      metaSpans.add(
+        TextSpan(
+          text: '$onTheWay on the way',
+          style: AppTheme.mono(fontSize: 12, color: s.onSurface),
+        ),
+      );
+    }
 
     // Trailing counts: "38 in · 4 late · 6 out".
     Widget? counts;
@@ -1444,8 +1505,12 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     );
   }
 
-  /// One meta line: `Organisation · location · ID(mono)`.
-  Widget _scannerMeta(Device device, {bool withLocation = false}) {
+  /// One meta line: `Organisation · location · No pin · ID(mono)`.
+  Widget _scannerMeta(
+    Device device, {
+    bool withLocation = false,
+    bool withPin = false,
+  }) {
     final s = Theme.of(context).colorScheme;
     final hasName = (device.deviceName ?? '').trim().isNotEmpty;
     final location = (device.location ?? '').trim();
@@ -1457,6 +1522,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
 
     add(TextSpan(text: _schoolNameFor(device.schoolId) ?? 'Unassigned'));
     if (withLocation && location.isNotEmpty) add(TextSpan(text: location));
+    // No check-in point yet: attendees get no map / travel time for it.
+    if (withPin && !device.hasPin) add(const TextSpan(text: 'No pin'));
     if (hasName) {
       add(
         TextSpan(
@@ -2896,7 +2963,7 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
 
     return ZListRow(
       title: _deviceTitle(device),
-      subtitleWidget: _scannerMeta(device, withLocation: true),
+      subtitleWidget: _scannerMeta(device, withLocation: true, withPin: true),
       // Phones: Enroll goes under the meta line so the name keeps its room.
       below: compact ? [enroll] : const [],
       trailing: Row(
@@ -2928,6 +2995,11 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
     String deviceType = device?.deviceType ?? 'fingerprint_scanner';
     String status = device?.status ?? 'offline';
     String? schoolId = device?.schoolId;
+    // Check-in point on the map (attendees' travel time is measured to it).
+    LatLng? pin =
+        device != null && device.hasPin
+            ? LatLng(device.latitude!, device.longitude!)
+            : null;
     bool isSaving = false;
     final isEdit = device != null;
 
@@ -3046,6 +3118,27 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                           decoration: field('Location'),
                         ),
                         const SizedBox(height: 16),
+                        _CheckInPointRow(
+                          pin: pin,
+                          onPick:
+                              isSaving
+                                  ? null
+                                  : () async {
+                                    final picked = await showLocationPicker(
+                                      dialogCtx,
+                                      initial: pin,
+                                    );
+                                    if (picked == null || !dialogCtx.mounted) {
+                                      return;
+                                    }
+                                    setStateDialog(() => pin = picked);
+                                  },
+                          onClear:
+                              isSaving
+                                  ? null
+                                  : () => setStateDialog(() => pin = null),
+                        ),
+                        const SizedBox(height: 16),
                         DropdownButtonFormField<String>(
                           value: status,
                           decoration: field('Status'),
@@ -3117,6 +3210,8 @@ class _SystemOwnerDashboardState extends State<SystemOwnerDashboard> {
                                           ? null
                                           : locationController.text.trim(),
                                   status: status,
+                                  latitude: pin?.latitude,
+                                  longitude: pin?.longitude,
                                 );
                                 if (isEdit) {
                                   await FirebaseService.updateDevice(updated);
@@ -3920,6 +4015,105 @@ class _SchoolDetailsPanel extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Device form: the scanner's check-in point ("Pinned · lat, lng" or
+/// "Not pinned") with one button that opens the map picker.
+class _CheckInPointRow extends StatelessWidget {
+  final LatLng? pin;
+  final VoidCallback? onPick;
+
+  /// Removes the pin (shown only while pinned).
+  final VoidCallback? onClear;
+  const _CheckInPointRow({
+    required this.pin,
+    required this.onPick,
+    this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final p = pin;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        border: Border.all(color: s.outlineVariant),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            p == null ? Icons.location_off_outlined : Icons.place_outlined,
+            size: 20,
+            color: s.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Check-in point',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: s.onSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(text: p == null ? 'Not pinned' : 'Pinned'),
+                      if (p != null) ...[
+                        const TextSpan(text: ' · '),
+                        TextSpan(
+                          text:
+                              '${p.latitude.toStringAsFixed(4)}, '
+                              '${p.longitude.toStringAsFixed(4)}',
+                          style: AppTheme.mono(
+                            fontSize: 12,
+                            color: s.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: s.onSurfaceVariant, fontSize: 12.5),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (p != null && onClear != null)
+            IconButton(
+              onPressed: onClear,
+              tooltip: 'Remove pin',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.close, size: 18, color: s.onSurfaceVariant),
+            ),
+          OutlinedButton(
+            onPressed: onPick,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              textStyle: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            child: Text(p == null ? 'Set pin' : 'Change'),
+          ),
+        ],
       ),
     );
   }

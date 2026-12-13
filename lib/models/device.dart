@@ -14,6 +14,12 @@ class Device {
   final String? location;
   final String? status; // "active" | "offline" | "maintenance"
 
+  /// Check-in point on the map (WGS84). Null until a manager pins it.
+  final double? latitude;
+  final double? longitude;
+
+  bool get hasPin => latitude != null && longitude != null;
+
   const Device({
     this.id,
     required this.deviceId,
@@ -27,6 +33,8 @@ class Device {
     this.rssi,
     this.location,
     this.status,
+    this.latitude,
+    this.longitude,
   });
 
   // Helper function to parse date from Firestore (handles both Timestamp and ISO string)
@@ -47,6 +55,12 @@ class Device {
     }
 
     return null;
+  }
+
+  static double? _parseDouble(dynamic value) {
+    if (value == null) return null;
+    if (value is num) return value.toDouble();
+    return double.tryParse(value.toString());
   }
 
   static int? _parseInt(dynamic value) {
@@ -70,6 +84,8 @@ class Device {
       rssi: _parseInt(data['rssi']),
       location: data['location'],
       status: data['status'] ?? 'offline',
+      latitude: _parseDouble(data['lat']),
+      longitude: _parseDouble(data['lng']),
     );
   }
 
@@ -86,6 +102,8 @@ class Device {
       if (rssi != null) 'rssi': rssi,
       if (location != null) 'location': location,
       if (status != null) 'status': status,
+      if (latitude != null) 'lat': latitude,
+      if (longitude != null) 'lng': longitude,
     };
   }
 }

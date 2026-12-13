@@ -12,7 +12,9 @@ import 'firebase_service.dart';
 
 /// Application-level user roles. Kept in sync with the `role` field stored on
 /// `users/{uid}` Firestore documents.
-enum UserRole { parent, teacher, schoolAdmin, systemOwner }
+/// ttendee = a worker / member / supervisor signed in with ID + PIN to see
+/// their own shift, map and travel time (not an admin role).
+enum UserRole { parent, teacher, schoolAdmin, systemOwner, attendee }
 
 UserRole? _parseUserRole(String? role) {
   switch (role) {
@@ -42,6 +44,8 @@ String userRoleToFirestore(UserRole role) {
       return 'teacher';
     case UserRole.parent:
       return 'parent';
+    case UserRole.attendee:
+      return 'attendee';
   }
 }
 
@@ -55,6 +59,9 @@ class AuthSession {
   final String? studentNumber;
   final String? name;
 
+  /// ID + PIN sign-ins: worker | teacher | student (collection of [uid]).
+  final String? personKind;
+
   /// For parent sessions, the students that this phone/student-number resolved
   /// to. Empty list for admin roles.
   final List<Student> students;
@@ -66,6 +73,7 @@ class AuthSession {
     this.schoolId,
     this.studentNumber,
     this.name,
+    this.personKind,
     this.students = const [],
   });
 }
@@ -85,17 +93,24 @@ class AuthService {
 
   /// Demo credentials kept so first-run exploration works without seeding
   /// any Firestore data.
-  static const Map<UserRole, Map<String, String>> _demoCredentials = {
-    UserRole.systemOwner: {'email': 'owner@school.com', 'password': 'owner123'},
-    UserRole.schoolAdmin: {'email': 'admin@school.com', 'password': 'admin123'},
-    UserRole.teacher: {'email': 'teacher@school.com', 'password': 'teacher123'},
-  };
+  /// The supervisor role has a general login (shown on the sign-in page) and
+  /// keeps the legacy teacher login working for anyone who already uses it.
+  static const List<({UserRole role, String email, String password})> _demoCredentials = [
+    (role: UserRole.systemOwner, email: 'owner@school.com', password: 'owner123'),
+    (role: UserRole.schoolAdmin, email: 'admin@school.com', password: 'admin123'),
+    (role: UserRole.teacher, email: 'supervisor@zenda.rw', password: 'supervisor123'),
+    (role: UserRole.teacher, email: 'teacher@school.com', password: 'teacher123'),
+  ];
   static const Map<String, String> _bootstrapAdminCredentials = {
     'email': 'isaacngendahayo2020@gmail.com',
     'password': 'admin123',
   };
   static const String demoParentStudentNumber = 'STD001';
   static const String demoParentPassword = 'parent123';
+
+  /// Demo attendee (works on an empty database).
+  static const String demoAttendeeId = 'W-001';
+  static const String demoAttendeePin = '1234';
 
   /// Stable id used by demo admin/teacher sessions when Firestore has no
   /// seeded school doc yet.
@@ -332,6 +347,103 @@ class AuthService {
     }
   }
 
+  // --- Attendee sign-in (ID number + PIN) --------------------------------
+
+  static const List<(String collection, String kind, List<String> idFields)> _attendeeSources = [
+    ('workers', 'worker', ['employeeId']),
+    ('teachers', 'teacher', ['employeeId']),
+    ('students', 'student', ['registrationNumber', 'studentId']),
+  ];
+
+  static String _collectionForKind(String kind) => switch (kind) {
+        'teacher' => 'teachers',
+        'student' => 'students',
+        _ => 'workers',
+      };
+
+  /// True when [secret] looks like an attendee PIN (4–6 digits).
+  static bool looksLikePin(String secret) => RegExp(r'^\d{4,6}$').hasMatch(secret.trim());
+
+  /// Attendee sign-in: [idNumber] is the employee / member ID shown in
+  /// People; [pin] is the 4–6 digit PIN a manager set (stored as
+  /// `pinHash` + `pinSalt` on the person's document).
+  static Future<AuthSession> signInAsAttendee({
+    required String idNumber,
+    required String pin,
+  }) async {
+    final id = idNumber.trim();
+    if (id.isEmpty) throw Exception('ID number is required');
+    if (!looksLikePin(pin)) throw Exception('PIN is 4 to 6 digits');
+
+    if (id.toUpperCase() == demoAttendeeId && pin == demoAttendeePin) {
+      _current = const AuthSession(
+        role: UserRole.attendee,
+        uid: 'demo-attendee',
+        personKind: 'worker',
+        schoolId: demoSchoolId,
+        name: 'Demo worker',
+      );
+      return _current!;
+    }
+
+    for (final src in _attendeeSources) {
+      for (final field in src.$3) {
+        QuerySnapshot<Map<String, dynamic>> snap;
+        try {
+          snap = await _firestore.collection(src.$1).where(field, isEqualTo: id).limit(1).get();
+        } catch (_) {
+          continue;
+        }
+        if (snap.docs.isEmpty) continue;
+        final doc = snap.docs.first;
+        final data = doc.data();
+        if (data['isActive'] == false) throw Exception('This account is inactive');
+        final hash = data['pinHash'] as String?;
+        final salt = data['pinSalt'] as String?;
+        if (hash == null || hash.isEmpty) {
+          throw Exception('No PIN yet. Ask your manager to set one.');
+        }
+        if (!_verifyPassword(pin.trim(), hash: hash, salt: salt)) {
+          throw Exception('Incorrect PIN');
+        }
+        unawaited(doc.reference.update({'lastLogin': FieldValue.serverTimestamp()}));
+        _current = AuthSession(
+          role: UserRole.attendee,
+          uid: doc.id,
+          personKind: src.$2,
+          schoolId: data['schoolId'] as String?,
+          name: (data['name'] ?? id).toString(),
+        );
+        return _current!;
+      }
+    }
+    throw Exception('No one found with this ID');
+  }
+
+  /// Manager action: set (or reset) a person's sign-in PIN.
+  static Future<void> setAttendeePin({
+    required String kind,
+    required String personId,
+    required String pin,
+  }) async {
+    if (!looksLikePin(pin)) throw Exception('PIN is 4 to 6 digits');
+    final salt = generateSalt();
+    await _firestore.collection(_collectionForKind(kind)).doc(personId).update({
+      'pinHash': hashPassword(pin.trim(), salt),
+      'pinSalt': salt,
+      'pinSetAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  /// Manager action: remove a person's PIN (they can no longer sign in).
+  static Future<void> clearAttendeePin({required String kind, required String personId}) {
+    return _firestore.collection(_collectionForKind(kind)).doc(personId).update({
+      'pinHash': FieldValue.delete(),
+      'pinSalt': FieldValue.delete(),
+      'pinSetAt': FieldValue.delete(),
+    });
+  }
+
   /// Restore the in-memory session from the SharedPreferences cache. Returns
   /// the resolved [AuthSession] or `null` when nothing usable is stored.
   ///
@@ -348,6 +460,40 @@ class AuthService {
     final studentNumber = stored['studentNumber'] as String?;
 
     if (role == null) return null;
+
+    if (role == UserRole.attendee) {
+      final kind = stored['personKind'] as String? ?? 'worker';
+      if (uid == null || uid.isEmpty) return null;
+      if (uid == 'demo-attendee') {
+        _current = const AuthSession(
+          role: UserRole.attendee,
+          uid: 'demo-attendee',
+          personKind: 'worker',
+          schoolId: demoSchoolId,
+          name: 'Demo worker',
+        );
+        return _current;
+      }
+      try {
+        final doc = await FastRead.doc(_firestore.collection(_collectionForKind(kind)).doc(uid));
+        if (doc.exists) {
+          final data = doc.data() ?? {};
+          if (data['isActive'] == false || (data['pinHash'] as String?)?.isEmpty != false) return null;
+          _current = AuthSession(
+            role: UserRole.attendee,
+            uid: uid,
+            personKind: kind,
+            schoolId: data['schoolId'] as String? ?? cachedSchoolId,
+            name: data['name'] as String?,
+          );
+          return _current;
+        }
+        return null;
+      } catch (_) {
+        _current = AuthSession(role: UserRole.attendee, uid: uid, personKind: kind, schoolId: cachedSchoolId);
+        return _current;
+      }
+    }
 
     if (role == UserRole.parent && studentNumber != null) {
       // Parents are restored entirely from cache; the live student lookup
@@ -449,18 +595,15 @@ class AuthService {
   // --- helpers ---
 
   static UserRole? _demoRoleForEmail(String email) {
-    for (final entry in _demoCredentials.entries) {
-      if (entry.value['email']?.toLowerCase() == email.toLowerCase()) {
-        return entry.key;
-      }
+    for (final d in _demoCredentials) {
+      if (d.email.toLowerCase() == email.toLowerCase()) return d.role;
     }
     return null;
   }
 
   static bool _isDemoCredentials(String email, String password) {
-    for (final entry in _demoCredentials.entries) {
-      if (entry.value['email']?.toLowerCase() == email.toLowerCase() &&
-          entry.value['password'] == password) {
+    for (final d in _demoCredentials) {
+      if (d.email.toLowerCase() == email.toLowerCase() && d.password == password) {
         return true;
       }
     }

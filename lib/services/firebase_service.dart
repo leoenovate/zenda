@@ -139,6 +139,7 @@ class FirebaseService {
             cell: data['cell'],
             fingerprintData: data['fingerprintData'],
             fingerprintTimestamp: data['fingerprintTimestamp'],
+            hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
             attendanceHistory: _parseAttendanceHistory(data),
           );
         }).toList();
@@ -472,6 +473,7 @@ class FirebaseService {
           cell: data['cell'],
           fingerprintData: data['fingerprintData'],
           fingerprintTimestamp: data['fingerprintTimestamp'],
+          hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
           attendanceHistory: _parseAttendanceHistory(data),
         );
       }).toList();
@@ -532,6 +534,7 @@ class FirebaseService {
               cell: data['cell'],
               fingerprintData: data['fingerprintData'],
               fingerprintTimestamp: data['fingerprintTimestamp'],
+              hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
               attendanceHistory: _parseAttendanceHistory(data),
             ),
           );
@@ -562,6 +565,7 @@ class FirebaseService {
               cell: data['cell'],
               fingerprintData: data['fingerprintData'],
               fingerprintTimestamp: data['fingerprintTimestamp'],
+              hasPin: data['pinHash'] is String && (data['pinHash'] as String).isNotEmpty,
               attendanceHistory: _parseAttendanceHistory(data),
             ),
           );
@@ -705,10 +709,13 @@ class FirebaseService {
       if (device.id == null) {
         throw Exception('Device ID is required for update');
       }
-      await _firestore
-          .collection('devices')
-          .doc(device.id)
-          .update(device.toFirestore());
+      final data = device.toFirestore();
+      // A removed check-in pin must clear the stored coordinates.
+      if (!device.hasPin) {
+        data['lat'] = FieldValue.delete();
+        data['lng'] = FieldValue.delete();
+      }
+      await _firestore.collection('devices').doc(device.id).update(data);
     } catch (e) {
       throw Exception('Failed to update device: $e');
     }

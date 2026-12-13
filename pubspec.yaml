@@ -26,6 +26,9 @@ dependencies:
   crypto: ^3.0.6
   flutter_svg: ^2.3.0
   google_fonts: ^6.3.3
+  flutter_map: ^8.3.2
+  latlong2: ^0.10.1
+  geolocator: ^14.1.2
 
 dev_dependencies:
   flutter_test:

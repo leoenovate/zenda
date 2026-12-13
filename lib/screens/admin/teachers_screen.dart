@@ -13,6 +13,7 @@ import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
 import '../../widgets/admin/enrollment_participant.dart';
 import '../../widgets/admin/person_device_enroll_dialog.dart';
+import '../../widgets/admin/pin_dialog.dart';
 import '../../widgets/admin/role_dropdown.dart';
 
 /// Label for a lead's free-text `subject` field: "Subject" for schools,
@@ -188,6 +189,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
         .firstOrNull;
     final hits = _enrollments.findEnrollments([t.employeeId, t.id]);
     final enrolled = hits.isNotEmpty;
+    final hasId = (t.employeeId ?? '').trim().isNotEmpty;
 
     return AdminPersonRow(
       onTap: () => _showFormDialog(teacher: t),
@@ -195,6 +197,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
       meta: [
         _roleLabel(t),
         t.subject,
+        if (t.hasPin) 'PIN',
         if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
       ],
       code: t.employeeId,
@@ -212,6 +215,22 @@ class _TeachersScreenState extends State<TeachersScreen> {
             icon: Icons.fingerprint_rounded,
             onSelected: () => _enroll(t),
           ),
+        AdminRowMenuItem(
+          label: 'Sign-in PIN',
+          icon: Icons.pin_outlined,
+          enabled: t.id != null && hasId,
+          tooltip: hasId ? null : 'Add an ID first',
+          onSelected: () async {
+            final changed = await showSetPinDialog(
+              context,
+              kind: AuthRoles.kindTeacher,
+              personId: t.id!,
+              name: t.name,
+              hasPin: t.hasPin,
+            );
+            if (changed != null && mounted) _load();
+          },
+        ),
         AdminRowMenuItem(
           label: 'Delete',
           icon: Icons.delete_outline_rounded,

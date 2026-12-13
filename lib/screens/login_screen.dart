@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'attendee/attendee_home_screen.dart';
 import 'parent_dashboard_screen.dart';
 import 'school_admin_dashboard.dart';
 import 'system_owner_dashboard.dart';
@@ -67,10 +68,24 @@ class _LoginScreenState extends State<LoginScreen> {
 
       AuthSession session;
       if (_isStudentNumber(emailOrStudentNumber)) {
-        session = await AuthService.signInAsParent(
-          studentNumber: emailOrStudentNumber,
-          password: password,
-        );
+        // ID + 4–6 digit PIN = attendee; otherwise (or if no such attendee)
+        // it is a family sign-in by member number.
+        AuthSession? attendee;
+        if (AuthService.looksLikePin(password)) {
+          try {
+            attendee = await AuthService.signInAsAttendee(
+              idNumber: emailOrStudentNumber,
+              pin: password,
+            );
+          } catch (e) {
+            if (!e.toString().contains('No one found')) rethrow;
+          }
+        }
+        session = attendee ??
+            await AuthService.signInAsParent(
+              studentNumber: emailOrStudentNumber,
+              password: password,
+            );
       } else {
         session = await AuthService.signInWithEmail(
           email: emailOrStudentNumber,
@@ -90,6 +105,7 @@ class _LoginScreenState extends State<LoginScreen> {
         uid: session.uid,
         schoolId: session.schoolId,
         studentNumber: session.studentNumber,
+        personKind: session.personKind,
       );
 
       if (!mounted) return;
@@ -115,6 +131,9 @@ class _LoginScreenState extends State<LoginScreen> {
           break;
         case UserRole.teacher:
           target = const TeacherDashboardScreen();
+          break;
+        case UserRole.attendee:
+          target = const AttendeeHomeScreen();
           break;
       }
 
@@ -220,8 +239,13 @@ class _LoginScreenState extends State<LoginScreen> {
               if (value == null || value.isEmpty) {
                 return 'Required';
               }
+              // An ID number + 4–6 digit PIN is an attendee sign-in.
+              final isId = _isStudentNumber(_emailController.text.trim());
+              if (isId && AuthService.looksLikePin(value)) return null;
               if (value.length < 6) {
-                return 'At least 6 characters';
+                return isId && RegExp(r'^\d+$').hasMatch(value)
+                    ? 'PIN is 4 to 6 digits'
+                    : 'At least 6 characters';
               }
               return null;
             },
@@ -288,8 +312,9 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
           _buildDemoCredential('Owner', 'owner@school.com', 'owner123'),
           _buildDemoCredential(T.v.admin, 'admin@school.com', 'admin123'),
-          _buildDemoCredential(T.v.lead, 'teacher@school.com', 'teacher123'),
+          _buildDemoCredential(T.v.lead, 'supervisor@zenda.rw', 'supervisor123'),
           _buildDemoCredential(T.v.contact, 'STD001', 'parent123'),
+          _buildDemoCredential(T.v.worker, 'W-001', '1234'),
         ],
       ),
     );

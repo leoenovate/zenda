@@ -410,11 +410,17 @@ class AdminRowMenuItem {
   /// Destructive (delete / deactivate): drawn in the error colour.
   final bool danger;
 
+  /// Greyed out and not selectable when false; [tooltip] says why.
+  final bool enabled;
+  final String? tooltip;
+
   const AdminRowMenuItem({
     required this.label,
     required this.icon,
     required this.onSelected,
     this.danger = false,
+    this.enabled = true,
+    this.tooltip,
   });
 }
 
@@ -435,28 +441,44 @@ class AdminRowMenu extends StatelessWidget {
             for (var i = 0; i < items.length; i++)
               PopupMenuItem<int>(
                 value: i,
-                child: Row(
-                  children: [
-                    Icon(
-                      items[i].icon,
-                      size: 18,
-                      color: items[i].danger ? s.error : s.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 12),
-                    Flexible(
-                      child: Text(
-                        items[i].label,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: items[i].danger ? s.error : s.onSurface,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                enabled: items[i].enabled,
+                child: _withTooltip(items[i], _itemRow(s, items[i])),
               ),
           ],
     );
+  }
+
+  static Widget _itemRow(ColorScheme s, AdminRowMenuItem item) {
+    final off = s.onSurface.withValues(alpha: 0.38);
+    return Row(
+      children: [
+        Icon(
+          item.icon,
+          size: 18,
+          color:
+              !item.enabled
+                  ? off
+                  : (item.danger ? s.error : s.onSurfaceVariant),
+        ),
+        const SizedBox(width: 12),
+        Flexible(
+          child: Text(
+            item.label,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color:
+                  !item.enabled ? off : (item.danger ? s.error : s.onSurface),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  static Widget _withTooltip(AdminRowMenuItem item, Widget child) {
+    final tip = item.tooltip;
+    if (tip == null || tip.isEmpty) return child;
+    return Tooltip(message: tip, child: child);
   }
 }
 

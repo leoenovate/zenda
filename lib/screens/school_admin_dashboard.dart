@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/device.dart';
@@ -29,6 +30,9 @@ import '../utils/responsive_builder.dart';
 import '../widgets/navigation/mobile_bottom_nav_shell.dart';
 import '../widgets/navigation/mobile_nav_sheet.dart';
 import '../widgets/app_update/update_overlay.dart';
+import '../widgets/map/location_picker.dart';
+import '../widgets/map/on_the_way_card.dart';
+import '../widgets/shift/my_shift_card.dart';
 import '../widgets/shift/shift_now_card.dart';
 import '../widgets/theme/theme_switcher.dart';
 import '../widgets/z_loading.dart';
@@ -815,6 +819,8 @@ class _SchoolAdminDashboardState extends State<SchoolAdminDashboard> {
     switch (_selected) {
       case _Section.dashboard:
         return _NowView(
+          schoolId:
+              (_schoolId ?? '').isNotEmpty ? _schoolId : _school?.id,
           devices: _devices,
           heartbeats: _heartbeats,
           heartbeatsReady: _heartbeatsReady,
@@ -933,6 +939,8 @@ Widget _scannerTag(String status) {
 }
 
 class _NowView extends StatefulWidget {
+  /// Organisation whose "On my way" positions are shown.
+  final String? schoolId;
   final List<Device> devices;
   final Map<String, DeviceHeartbeat> heartbeats;
 
@@ -944,6 +952,7 @@ class _NowView extends StatefulWidget {
   final ValueChanged<Device> onEnroll;
 
   const _NowView({
+    required this.schoolId,
     required this.devices,
     required this.heartbeats,
     required this.heartbeatsReady,
@@ -958,6 +967,9 @@ class _NowView extends StatefulWidget {
 }
 
 class _NowViewState extends State<_NowView> {
+  /// Keeps the "On the way" stream + map when the layout switches columns.
+  final _onTheWayKey = GlobalKey();
+  final _myShiftKey = GlobalKey();
   Timer? _boardTimer;
   Session? _session;
   ShiftBoard? _board;
@@ -1075,6 +1087,14 @@ class _NowViewState extends State<_NowView> {
             : const <Device>[];
     final alert = offline.isEmpty ? null : _scannerAlert(offline, now);
     final shiftCard = _shiftCard(now);
+    // The manager may be on a shift too (anyone on a shift is an attendee).
+    final myShift = MyShiftCard(key: _myShiftKey);
+    final onTheWay = OnTheWayCard(
+      key: _onTheWayKey,
+      schoolId: widget.schoolId,
+      devices: widget.devices,
+      onPinScanners: () => widget.onNavigate(_Section.devices),
+    );
     final board = _board;
     final notIn = board == null ? const <Widget>[] : _notInSection(board);
     final checkIns = board == null ? const <Widget>[] : _checkInsSection(board);
@@ -1100,7 +1120,7 @@ class _NowViewState extends State<_NowView> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
-                      children: [shiftCard, ...scanners],
+                      children: [myShift, shiftCard, onTheWay, ...scanners],
                     ),
                   ),
                   const SizedBox(width: 16),
@@ -1126,7 +1146,9 @@ class _NowViewState extends State<_NowView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (alert != null) ...[alert, const SizedBox(height: 10)],
+                  myShift,
                   shiftCard,
+                  onTheWay,
                   ...notIn,
                   ...checkIns,
                   ...scanners,
@@ -1665,6 +1687,105 @@ class _EmptyCard extends StatelessWidget {
   }
 }
 
+/// Scanner form row: "Check-in point · Pinned -1.9441, 30.0619" + Set pin /
+/// Change (opens the map picker). Bordered like the text fields above it.
+class _CheckInPointRow extends StatelessWidget {
+  final LatLng? pin;
+  final VoidCallback? onPick;
+
+  /// Removes the pin (shown only while pinned).
+  final VoidCallback? onClear;
+
+  const _CheckInPointRow({
+    required this.pin,
+    required this.onPick,
+    this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final meta = zMeta(context);
+    final p = pin;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: s.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: s.outlineVariant),
+      ),
+      child: Row(
+        children: [
+          // Phones: the coordinates need the room more than the icon.
+          if (!zIsCompact(context)) ...[
+            Icon(Icons.place_outlined, size: 20, color: s.onSurfaceVariant),
+            const SizedBox(width: 10),
+          ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Check-in point',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: s.onSurfaceVariant),
+                ),
+                const SizedBox(height: 2),
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(text: p == null ? 'Not pinned' : 'Pinned'),
+                      if (p != null) ...[
+                        const TextSpan(text: ' · '),
+                        TextSpan(
+                          text:
+                              '${p.latitude.toStringAsFixed(4)}, '
+                              '${p.longitude.toStringAsFixed(4)}',
+                          style: AppTheme.mono(fontSize: 12, color: meta),
+                        ),
+                      ],
+                    ],
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: p == null ? s.onSurfaceVariant : s.onSurface,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (p != null && onClear != null)
+            IconButton(
+              onPressed: onClear,
+              tooltip: 'Remove pin',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.close, size: 18, color: s.onSurfaceVariant),
+            ),
+          OutlinedButton(
+            onPressed: onPick,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              side: BorderSide(color: s.outlineVariant, width: 1.5),
+              textStyle: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            child: Text(p == null ? 'Set pin' : 'Change'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 // ----------------------------------------------------------------------
 // Scanners view (section enum keeps the name 'devices')
 // ----------------------------------------------------------------------
@@ -1906,6 +2027,7 @@ class _DevicesViewState extends State<_DevicesView> {
       if (hasName) device.deviceId,
       if (device.location != null && device.location!.trim().isNotEmpty)
         device.location!,
+      if (!device.hasPin) 'No pin',
       if (status == 'active' && seen != null)
         'Seen ${_ago(seen, now)}'
       else
@@ -2166,6 +2288,10 @@ class _DevicesViewState extends State<_DevicesView> {
     );
     String deviceType = device?.deviceType ?? 'fingerprint_scanner';
     String status = device?.status ?? 'offline';
+    LatLng? pin =
+        device != null && device.hasPin
+            ? LatLng(device.latitude!, device.longitude!)
+            : null;
     bool isSaving = false;
     final isEdit = device != null;
 
@@ -2223,6 +2349,27 @@ class _DevicesViewState extends State<_DevicesView> {
                         TextField(
                           controller: locationController,
                           decoration: field('Location'),
+                        ),
+                        const SizedBox(height: 16),
+                        _CheckInPointRow(
+                          pin: pin,
+                          onPick:
+                              isSaving
+                                  ? null
+                                  : () async {
+                                    final picked = await showLocationPicker(
+                                      dialogCtx,
+                                      initial: pin,
+                                    );
+                                    if (picked == null || !dialogCtx.mounted) {
+                                      return;
+                                    }
+                                    setStateDialog(() => pin = picked);
+                                  },
+                          onClear:
+                              isSaving
+                                  ? null
+                                  : () => setStateDialog(() => pin = null),
                         ),
                         const SizedBox(height: 16),
                         DropdownButtonFormField<String>(
@@ -2290,6 +2437,8 @@ class _DevicesViewState extends State<_DevicesView> {
                                           ? null
                                           : locationController.text.trim(),
                                   status: status,
+                                  latitude: pin?.latitude,
+                                  longitude: pin?.longitude,
                                 );
                                 if (isEdit) {
                                   await FirebaseService.updateDevice(updated);

@@ -12,6 +12,7 @@ import '../../widgets/admin/admin_list_scaffold.dart';
 import '../../widgets/admin/enrolled_badge.dart';
 import '../../widgets/admin/enrollment_participant.dart';
 import '../../widgets/admin/person_device_enroll_dialog.dart';
+import '../../widgets/admin/pin_dialog.dart';
 
 /// Screen for `workers/` records, shown to users as [Vocab.workers].
 class WorkersScreen extends StatefulWidget {
@@ -184,12 +185,14 @@ class _WorkersScreenState extends State<WorkersScreen> {
         .firstOrNull;
     final hits = _enrollments.findEnrollments([w.employeeId, w.id]);
     final enrolled = _isEnrolled(w);
+    final hasId = (w.employeeId ?? '').trim().isNotEmpty;
 
     return AdminPersonRow(
       onTap: () => _showFormDialog(worker: w),
       name: w.name,
       meta: [
         _roleLabel(w) ?? 'No role',
+        if (w.hasPin) 'PIN',
         if (widget.showSchoolFilter && widget.schools.length > 1) schoolName,
       ],
       code: w.employeeId,
@@ -207,6 +210,22 @@ class _WorkersScreenState extends State<WorkersScreen> {
             icon: Icons.fingerprint_rounded,
             onSelected: () => _enroll(w),
           ),
+        AdminRowMenuItem(
+          label: 'Sign-in PIN',
+          icon: Icons.pin_outlined,
+          enabled: w.id != null && hasId,
+          tooltip: hasId ? null : 'Add an ID first',
+          onSelected: () async {
+            final changed = await showSetPinDialog(
+              context,
+              kind: 'worker',
+              personId: w.id!,
+              name: w.name,
+              hasPin: w.hasPin,
+            );
+            if (changed != null && mounted) _load();
+          },
+        ),
         AdminRowMenuItem(
           label: 'Delete',
           icon: Icons.delete_outline_rounded,

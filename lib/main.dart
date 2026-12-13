@@ -3,6 +3,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:provider/provider.dart';
 import 'firebase_options.dart';
 import 'screens/login_screen.dart';
+import 'screens/attendee/attendee_home_screen.dart';
 import 'screens/school_admin_dashboard.dart';
 import 'screens/system_owner_dashboard.dart';
 import 'screens/parent_dashboard_screen.dart';
@@ -280,6 +281,9 @@ class _AuthWrapperState extends State<AuthWrapper> {
               break;
             case UserRole.parent:
               targetScreen = const LoginScreen();
+              break;
+            case UserRole.attendee:
+              targetScreen = const AttendeeHomeScreen();
               break;
           }
         }
